@@ -67,7 +67,7 @@ def testNumericalKernels():
         )
         for row in (0, 1):
             assert summaries[row] == pytest.approx(
-                np.mean(np.repeat(widths, histograms[row, 1:]))
+                np.mean(np.log(np.repeat(widths, histograms[row, 1:])))
             )
         assert supportedBlocks.tolist() == [1, 1, 0]
         np.testing.assert_allclose(influences, 0, atol=1e-8)
@@ -94,6 +94,7 @@ def testFrozenDetectorAndIJ(caplog, summaryFunction, confidenceLevel):
     saved = counts.copy()
     regions = [("chr1", start, start + 20000) for start in (1000, 0, 500, 100)]
     options = cc.LengthScaleOptions(
+        method="music",
         blockWidthBP=20000,
         scaleStartBP=None,
         scaleFactor=1.5,
@@ -120,17 +121,28 @@ def testFrozenDetectorAndIJ(caplog, summaryFunction, confidenceLevel):
     rows = result["sampleResults"]
 
     if summaryFunction is np.mean:
+        narrowLog = (8 * np.log(700) + 12 * np.log(1100) + 36 * np.log(1500)) / 56
+        wideLog = (
+            20 * np.log(3500)
+            + 30 * np.log(5100)
+            + 33 * np.log(7700)
+            + 93 * np.log(11500)
+            + 104 * np.log(17300)
+        ) / 280
+        expectedLog = np.array([narrowLog, narrowLog, wideLog, np.log(700)])
         np.testing.assert_allclose(
-            [rows[index]["scaleBP"] for index in (0, 1, 2, 4)],
-            [1300, 1300, 3345800 / 280, 700],
+            [rows[index]["logScale"] for index in (0, 1, 2, 4)], expectedLog
         )
-    assert rows[3]["scaleBP"] is None
+        np.testing.assert_allclose(
+            [rows[index]["scaleBP"] for index in (0, 1, 2, 4)], np.exp(expectedLog)
+        )
+    assert rows[3]["scaleBP"] is rows[3]["logScale"] is None
     assert [r["supportedBinCount"] for r in rows] == [56, 56, 280, 0, 8]
     assert all(not {"q50BP", "q75BP", "q90BP"}.intersection(row) for row in rows)
     assert result["settings"]["summaryFunction"] == (
         "mean" if summaryFunction is np.mean else "custom"
     )
-    assert result["settings"]["CIMethod"] == "IJNormal"
+    assert result["settings"]["CIMethod"] == "IJLogNormal"
     assert result["settings"]["regions"] == [list(region) for region in regions]
     assert "bootstrapReplicates" not in result["settings"]
     assert rows[0]["histogramCounts"] == [744, 0, 0, 8, 12, 36, 0, 0, 0, 0, 0, 0]
@@ -148,54 +160,61 @@ def testFrozenDetectorAndIJ(caplog, summaryFunction, confidenceLevel):
         assert not {"conditionalCILowerBP", "conditionalCIUpperBP"}.intersection(row)
         if not len(supported):
             assert row["CIStatus"] == "noSupport"
-            assert row["SEBP"] is row["blockInfluenceBP"] is None
+            assert row["logScale"] is row["logSE"] is row["blockInfluenceLog"] is None
             influences.append(None)
             continue
-        point = (
-            np.mean(supported)
+        logSupported = np.log(supported)
+        logPoint = (
+            np.mean(logSupported)
             if summaryFunction is np.mean
-            else np.sqrt(np.mean(np.square(supported)))
+            else np.sqrt(np.mean(np.square(logSupported)))
         )
-        assert row["scaleBP"] == pytest.approx(point)
+        assert row["logScale"] == pytest.approx(logPoint)
+        assert row["scaleBP"] == pytest.approx(np.exp(logPoint))
         blockCounts = np.count_nonzero(profile, axis=1)
+        logProfile = np.where(profile > 0, np.log(np.maximum(profile, 1)), 0.0)
         if summaryFunction is np.mean:
-            influence = 4 * (profile.sum(axis=1) - point * blockCounts) / len(supported)
+            influence = (
+                4 * (logProfile.sum(axis=1) - logPoint * blockCounts) / len(supported)
+            )
         else:
             influence = (
                 4
-                * (np.square(profile).sum(axis=1) - point**2 * blockCounts)
-                / (2 * point * len(supported))
+                * (np.square(logProfile).sum(axis=1) - logPoint**2 * blockCounts)
+                / (2 * logPoint * len(supported))
             )
         influences.append(influence)
         if np.count_nonzero(blockCounts) < 2:
             assert row["CIStatus"] == "insufficientBlocks"
-            assert row["SEBP"] is row["blockInfluenceBP"] is None
+            assert row["logSE"] is row["blockInfluenceLog"] is None
             assert row["CILowerBP"] is row["CIUpperBP"] is None
             continue
         standardError = np.linalg.norm(influence) / 4
         np.testing.assert_allclose(
-            row["blockInfluenceBP"], influence, rtol=2e-6, atol=1e-7
+            row["blockInfluenceLog"], influence, rtol=2e-6, atol=1e-7
         )
-        assert row["SEBP"] == pytest.approx(standardError, rel=2e-6)
+        assert row["logSE"] == pytest.approx(standardError, rel=2e-6)
         np.testing.assert_allclose(
             [row["CILowerBP"], row["CIUpperBP"]],
             [
-                row["scaleBP"] - criticalValue * standardError,
-                row["scaleBP"] + criticalValue * standardError,
+                np.exp(logPoint - criticalValue * standardError),
+                np.exp(logPoint + criticalValue * standardError),
             ],
             rtol=2e-6,
         )
 
     assert result["pointDefinedSampleIDs"] == ["narrow", "copy", "wide", "rare"]
-    points = np.array([rows[index]["scaleBP"] for index in (0, 1, 2, 4)])
-    assert result["scaleBP"] == pytest.approx(
-        np.mean(points)
+    logPoints = np.array([rows[index]["logScale"] for index in (0, 1, 2, 4)])
+    expectedAggregateLog = (
+        np.mean(logPoints)
         if summaryFunction is np.mean
-        else np.sqrt(np.mean(np.square(points)))
+        else np.sqrt(np.mean(np.square(logPoints)))
     )
+    assert result["logScale"] == pytest.approx(expectedAggregateLog)
+    assert result["scaleBP"] == pytest.approx(np.exp(expectedAggregateLog))
     assert (result["definedSampleCount"], result["sampleCount"]) == (4, 5)
     assert result["CIStatus"] == "insufficientBlocks"
-    assert result["SEBP"] is result["blockInfluenceBP"] is None
+    assert result["logSE"] is result["blockInfluenceLog"] is None
     assert result["CILowerBP"] is result["CIUpperBP"] is None
     assert not any("bootstrap" in key or "Bootstrap" in key for key in result)
     assert rows[0]["CIStatus"] == "ok"
@@ -205,19 +224,27 @@ def testFrozenDetectorAndIJ(caplog, summaryFunction, confidenceLevel):
         counts[:, :4], 100, options=options, summaryFunction=summaryFunction
     )
     if summaryFunction is np.mean:
-        aggregatePoint = points[:3].mean()
+        aggregateLogPoint = logPoints[:3].mean()
         aggregateInfluence = np.mean(np.stack(influences[:3]), axis=0)
     else:
-        aggregatePoint = np.sqrt(np.mean(np.square(points[:3])))
-        gradient = points[:3] / (3 * aggregatePoint)
+        aggregateLogPoint = np.sqrt(np.mean(np.square(logPoints[:3])))
+        gradient = logPoints[:3] / (3 * aggregateLogPoint)
         aggregateInfluence = np.stack(influences[:3], axis=1) @ gradient
-    assert aggregate["scaleBP"] == pytest.approx(aggregatePoint)
+    assert aggregate["logScale"] == pytest.approx(aggregateLogPoint)
+    assert aggregate["scaleBP"] == pytest.approx(np.exp(aggregateLogPoint))
     np.testing.assert_allclose(
-        aggregate["blockInfluenceBP"], aggregateInfluence, rtol=2e-6, atol=1e-7
+        aggregate["blockInfluenceLog"], aggregateInfluence, rtol=2e-6, atol=1e-7
     )
     assert aggregate["CIStatus"] == "ok"
-    assert aggregate["SEBP"] == pytest.approx(
-        np.linalg.norm(aggregateInfluence) / 4, rel=2e-6
+    aggregateSE = np.linalg.norm(aggregateInfluence) / 4
+    assert aggregate["logSE"] == pytest.approx(aggregateSE, rel=2e-6)
+    np.testing.assert_allclose(
+        [aggregate["CILowerBP"], aggregate["CIUpperBP"]],
+        [
+            np.exp(aggregateLogPoint - criticalValue * aggregateSE),
+            np.exp(aggregateLogPoint + criticalValue * aggregateSE),
+        ],
+        rtol=2e-6,
     )
 
     single = cc.estimateLengthScaleCounts(
@@ -225,7 +252,7 @@ def testFrozenDetectorAndIJ(caplog, summaryFunction, confidenceLevel):
     )
 
     assert single["CIStatus"] == "insufficientBlocks" and single["CILowerBP"] is None
-    assert single["SEBP"] is single["blockInfluenceBP"] is None
+    assert single["logSE"] is single["blockInfluenceLog"] is None
     assert "largestSupportBP" not in single["sampleResults"][0]
 
     records = [r for r in caplog.records if r.name == "ccounts.lengthScale"]
@@ -253,6 +280,7 @@ def testMeanFilterReference(monkeypatch):
         counts[block, 2, 10 : 35 + 5 * block] = 20
     saved = counts.copy()
     options = cc.LengthScaleOptions(
+        method="music",
         blockWidthBP=5100,
         returnProfiles=True,
         filterType="mean",
@@ -326,6 +354,7 @@ def testReaderCentersAndOwnership(countSources, monkeypatch):
             return self.handle.countRegion(*args)
 
     options = cc.LengthScaleOptions(
+        method="music",
         binSizeBP=25,
         blockWidthBP=100,
         scaleStartBP=None,
@@ -360,10 +389,18 @@ def testReaderCentersAndOwnership(countSources, monkeypatch):
 
         assert [r["sampleID"] for r in result["sampleResults"]] == ["fragments", "bam"]
         assert [r["totalEvents"] for r in result["sampleResults"]] == [5, 5]
-        assert [r["scaleBP"] for r in result["sampleResults"]] == [37.5, 37.5]
-        assert result["scaleBP"] == 18.75
+        np.testing.assert_allclose(
+            [r["logScale"] for r in result["sampleResults"]],
+            [np.log(75) / 2, np.log(75) / 2],
+        )
+        np.testing.assert_allclose(
+            [r["scaleBP"] for r in result["sampleResults"]],
+            [np.sqrt(75), np.sqrt(75)],
+        )
+        assert result["logScale"] == pytest.approx(np.log(75) / 4)
+        assert result["scaleBP"] == pytest.approx(75**0.25)
         assert result["CIStatus"] == "insufficientBlocks"
-        assert result["SEBP"] is None
+        assert result["logSE"] is None
         assert result["settings"]["summaryFunction"] == "custom"
         assert len(calls) == 2 and all(
             args[4].countMode == "center" and args[5] is False for args in calls
@@ -395,9 +432,10 @@ def testReaderCentersAndOwnership(countSources, monkeypatch):
             summaryFunction=halveMean,
         )
         sample = single["sampleResults"][0]
-        assert single["scaleBP"] == sample["scaleBP"] == 37.5
-        assert single["blockInfluenceBP"] is sample["blockInfluenceBP"] is None
-        assert single["SEBP"] is sample["SEBP"] is None
+        assert single["logScale"] == sample["logScale"] == pytest.approx(np.log(75) / 2)
+        assert single["scaleBP"] == sample["scaleBP"] == pytest.approx(np.sqrt(75))
+        assert single["blockInfluenceLog"] is sample["blockInfluenceLog"] is None
+        assert single["logSE"] is sample["logSE"] is None
 
         callCount = len(calls)
         for fields in (
@@ -436,7 +474,7 @@ def testBedGraphCountSemantics(tmp_path, value, caplog):
     path.write_text(f"chr1\t0\t50\t{value}\n")
 
     indexed = cc.prepareIndex(path, "BEDGRAPH", targetPath=tmp_path / "counts.bg.gz")
-    options = cc.LengthScaleOptions(blockWidthBP=100, scaleStartBP=None)
+    options = cc.LengthScaleOptions(method="music", blockWidthBP=100, scaleStartBP=None)
 
     with cc.openSources(
         [cc.SourceSpec(indexed, "BEDGRAPH", "s")], cc.GridSpec({"chr1": 100}, 25)
@@ -489,7 +527,7 @@ def testH5ADCountsAndGrid(storage, tmp_path, caplog):
     with h5py.File(path, "r+") as handle:
         handle["var/end"][-1] = 150
     source = cc.SourceSpec(path, "H5AD", "s", selection=selection)
-    options = cc.LengthScaleOptions(blockWidthBP=150, scaleStartBP=None)
+    options = cc.LengthScaleOptions(method="music", blockWidthBP=150, scaleStartBP=None)
 
     with cc.openSources([source], cc.GridSpec({"chr1": 150}, 50)) as reader:
         with caplog.at_level(logging.INFO, logger="ccounts.lengthScale"):
@@ -620,7 +658,12 @@ def testCustomMasksAndHalfOpenRegions(countSources, recwarn):
 
     sizes = {"chr1": 115}
     options = cc.LengthScaleOptions(
-        binSizeBP=2, blockCount=3, blockWidthBP=10, scaleStartBP=None, filterType="mean"
+        method="music",
+        binSizeBP=2,
+        blockCount=3,
+        blockWidthBP=10,
+        scaleStartBP=None,
+        filterType="mean",
     )
     exclusions = {"chr1": [(10, 20), (50, 51)]}
     source = cc.SourceSpec(countSources["events"], "FRAGMENTS", "s")
@@ -717,7 +760,7 @@ def testPhysicalFilterGrid():
         403900,
     ]
     threeBinWidths = [300, 500, 700, 900, 1100, 1500]
-    options = cc.LengthScaleOptions()
+    options = cc.LengthScaleOptions(method="music")
     assert options.scaleEndBP == options.blockWidthBP == 500000
     assert (options.scaleStartBP, options.scaleFactor) == (500, 1.25)
     assert options.pValueWindowBP == 2500
@@ -830,7 +873,7 @@ def testMappabilityCorrection():
             assert corrected.dtype == outputDtype
             assert not np.shares_memory(corrected, values)
 
-    options = cc.LengthScaleOptions(blockWidthBP=700)
+    options = cc.LengthScaleOptions(method="music", blockWidthBP=700)
     for filterType in ("median", "mean"):
         configured = replace(options, filterType=filterType)
         plain = cc.estimateLengthScaleCounts(counts, 100, options=configured)
@@ -858,7 +901,7 @@ def testMappabilityCorrection():
 
 
 def testInvalidCountsOptionsAndRegions():
-    options = cc.LengthScaleOptions(blockWidthBP=600)
+    options = cc.LengthScaleOptions(method="music", blockWidthBP=600)
     assert options.backgroundWindowBP == 50000
 
     for width, expected in (
@@ -950,16 +993,33 @@ def testInvalidCountsOptionsAndRegions():
         options=configured,
         summaryFunction=lambda values, *, weights: 0.0,
     )
-    assert result["scaleBP"] == 0
-    assert result["SEBP"] == 0
-    np.testing.assert_array_equal(result["blockInfluenceBP"], [0.0, 0.0])
+    assert result["logScale"] == 0.0
+    assert result["scaleBP"] == 1.0
+    assert result["logSE"] == 0.0
+    assert result["CILowerBP"] == 1.0 and result["CIUpperBP"] == 1.0
+    np.testing.assert_array_equal(result["blockInfluenceLog"], [0.0, 0.0])
+
+    with pytest.raises(cc.NumericalError):
+        cc.estimateLengthScaleCounts(
+            supported,
+            100,
+            options=configured,
+            summaryFunction=lambda values, *, weights: 1000.0,
+        )
+
+    gridLimited = cc.estimateLengthScaleCounts(supported, 100, options=configured)
+    assert gridLimited["lowerGridLimited"] and gridLimited["upperGridLimited"]
+    assert gridLimited["sampleResults"][0]["lowerGridLimited"]
+    assert gridLimited["sampleResults"][0]["upperGridLimited"]
 
 
 def testDefaultBinSizeAndTrimmedBlocks(countSources, caplog):
     assert cc.LengthScaleOptions().binSizeBP is None
     assert cc.LengthScaleOptions(binSizeBP=150).blockWidthBP == 500000
 
-    options = cc.LengthScaleOptions(blockCount=2, blockWidthBP=500, scaleStartBP=None)
+    options = cc.LengthScaleOptions(
+        method="music", blockCount=2, blockWidthBP=500, scaleStartBP=None
+    )
     source = cc.SourceSpec(countSources["events"], "FRAGMENTS", "s")
     with cc.openSources([source], cc.GridSpec({"chr1": 1200}, 25)) as reader:
         with caplog.at_level(logging.INFO, logger="ccounts.lengthScale"):
@@ -1038,3 +1098,134 @@ def testDefaultBinSizeAndTrimmedBlocks(countSources, caplog):
         assert trimmed["sampleResults"][0]["analyzedBP"] == 450
     with pytest.raises(cc.InputError):
         cc.estimateLengthScaleCounts(np.zeros((1, 1, 4)), 150, options=options)
+
+
+def testDoBInvariantsGridAndReader(countSources):
+    from ccounts.lengthScale import _blockDoBVariance
+
+    rng = np.random.default_rng(7)
+    valuesMat = rng.integers(0, 12, size=(2, 40), dtype=np.int64)
+    widthBinVec = np.array([4, 6, 8, 12], dtype=np.intp)
+    actualMat = _blockDoBVariance(valuesMat, widthBinVec)
+    expectedMat = np.empty_like(actualMat)
+    for sample, sigVec in enumerate(valuesMat.astype(float)):
+        for k, w in enumerate(widthBinVec):
+            w, h = int(w), int(w) // 2
+            segs = [sigVec[i : i + 3 * w] for i in range(len(sigVec) - 3 * w + 1)]
+            even = [s[0::2] if i % 2 == 0 else s[1::2] for i, s in enumerate(segs)]
+            odd = [s[1::2] if i % 2 == 0 else s[0::2] for i, s in enumerate(segs)]
+            yE = [e[h : 2 * h].mean() - 0.5 * (e[:h].mean() + e[2 * h :].mean()) for e in even]
+            yO = [o[h : 2 * h].mean() - 0.5 * (o[:h].mean() + o[2 * h :].mean()) for o in odd]
+            expectedMat[sample, k] = np.mean(np.multiply(yE, yO))
+    np.testing.assert_allclose(actualMat, expectedMat, rtol=1e-12, atol=1e-12)
+
+    # constant baselines and linear ramps yield zero scale variance
+    rampVec = np.arange(120, dtype=np.int64)
+    flatArr = np.stack([np.full((4, 120), 5), np.broadcast_to(2 * rampVec + 3, (4, 120))], axis=1)
+    flatRes = cc.estimateLengthScaleCounts(flatArr, 100, options=cc.LengthScaleOptions(blockWidthBP=12000, scaleStartBP=400))
+    assert flatRes["status"] == "noPositiveVariance" and flatRes["CIStatus"] == "noSupport"
+    assert flatRes["scaleBP"] is flatRes["logScale"] is None
+    for row in flatRes["sampleResults"]:
+        assert row["status"] == "noPositiveVariance" and row["excessCV2"] == 0.0
+        np.testing.assert_allclose(row["varianceByScale"], 0.0, atol=1e-12)
+
+    # broad > narrow calibration, exact 2x scaling invariance, and 10% thinning stability
+    lamNarrowMat = np.full((32, 2000), 0.8)
+    lamBroadMat = np.full((32, 2000), 0.8)
+    for center in (300, 900, 1500):
+        lamNarrowMat[:, center : center + 12] += 8.0
+        lamBroadMat[:, center : center + 140] += 4.0
+    narrowArr = rng.poisson(lamNarrowMat)[:, None, :]
+    broadArr = rng.poisson(lamBroadMat)[:, None, :]
+    opts = cc.LengthScaleOptions(blockWidthBP=300000, scaleStartBP=600, scaleEndBP=100000)
+    resN = cc.estimateLengthScaleCounts(narrowArr, 150, options=opts)
+    resB = cc.estimateLengthScaleCounts(broadArr, 150, options=opts)
+    resDup = cc.estimateLengthScaleCounts(2 * broadArr, 150, options=opts)
+    resThin = cc.estimateLengthScaleCounts(rng.binomial(broadArr, 0.10), 150, options=opts)
+    assert resB["scaleBP"] > 4.0 * resN["scaleBP"]
+    assert resB["sampleResults"][0]["q50BP"] > resN["sampleResults"][0]["q50BP"]
+    for key in ("scaleBP", "logScale", "logSE", "CILowerBP", "CIUpperBP"):
+        assert resDup[key] == pytest.approx(resB[key], rel=1e-12)
+    assert resDup["sampleResults"][0]["excessCV2"] == pytest.approx(resB["sampleResults"][0]["excessCV2"], rel=1e-12)
+    assert abs(resThin["scaleBP"] - resB["scaleBP"]) / resB["scaleBP"] < 0.12
+
+    # even-bin filter grid bounds and invalid option/grid checks
+    resHg38 = cc.estimateLengthScaleCounts(np.zeros((1, 1, 3333), dtype=np.int64), 150)
+    widths = resHg38["settings"]["filterWidthsBP"]
+    assert (widths[0], widths[-1], len(widths)) == (600, 158700, 25)
+    assert all(w % 150 == 0 and (w // 150) % 2 == 0 and 4 <= w // 150 <= 1111 for w in widths)
+    for badMethod in ("evenOddDoB", "MUSIC", " dob ", None, 1):
+        with pytest.raises(cc.InputError):
+            cc.LengthScaleOptions(method=badMethod)
+    for binSizeBP, fields in (
+        (100, {"blockWidthBP": 1100, "scaleStartBP": None}),
+        (150, {"blockWidthBP": 3000, "scaleStartBP": 1000, "scaleEndBP": 900}),
+        (100, {"blockWidthBP": 2400, "scaleStartBP": 400, "scaleFactor": np.nextafter(1.0, 2.0)}),
+    ):
+        with pytest.raises(cc.InputError):
+            cfg = cc.LengthScaleOptions(**fields)
+            cc.estimateLengthScaleCounts(np.zeros((1, 1, cfg.blockWidthBP // binSizeBP), dtype=np.int64), binSizeBP, options=cfg)
+    with pytest.raises(cc.InputError):
+        cc.estimateLengthScaleCounts(broadArr[:1], 150, options=opts, smoothingCounts=broadArr[:1])
+
+    # reader integration with default method='dob'
+    sources = [
+        cc.SourceSpec(countSources["eventsBAM"], "BAM", "bam", cc.CountOptions(countMode="coverage", bamInputMode="fragments"), selection=("A",)),
+        cc.SourceSpec(countSources["events"], "FRAGMENTS", "frag", cc.CountOptions(countMode="coverage", fragmentsUseReadSupport=True), selection=("A",)),
+    ]
+    with cc.openSources(sources, cc.GridSpec({"chr1": 115}, 5)) as reader:
+        res = reader.estimateLengthScale(
+            options=cc.LengthScaleOptions(binSizeBP=5, blockWidthBP=100, scaleStartBP=None, scaleFactor=1.5),
+            regions=[("chr1", 0, 100)],
+            excludeRanges={},
+        )
+        assert res["settings"]["method"] == "dob" and res["settings"]["filterWidthsBP"] == [20, 30]
+        assert [r["totalEvents"] for r in res["sampleResults"]] == [5, 5]
+
+
+@pytest.mark.parametrize("summaryFunction,confidenceLevel", [(np.mean, 0.8), (weightedRMS, 0.95)])
+def testDoBEstimatorAndIJ(summaryFunction, confidenceLevel):
+    rng = np.random.default_rng(11)
+    nBlocks, nBins = 16, 400
+    countsArr = np.zeros((nBlocks, 5, nBins), dtype=np.int64)
+    for b in range(nBlocks):
+        lamN, lamW = np.full(nBins, 1.0), np.full(nBins, 1.0)
+        for pos in (60, 220):
+            lamN[pos : pos + 6 + 2 * (b % 4)] += 10.0
+            lamW[pos : pos + 30 + 8 * (b % 4)] += 6.0
+        countsArr[b, 0] = countsArr[b, 1] = rng.poisson(lamN)
+        countsArr[b, 2] = rng.poisson(lamW)
+    countsArr[0, 4] = countsArr[0, 0]
+    savedArr = countsArr.copy()
+
+    opts = cc.LengthScaleOptions(blockWidthBP=nBins * 100, scaleStartBP=400, scaleFactor=1.4, confidenceLevel=confidenceLevel)
+    kw = {} if summaryFunction is np.mean else {"summaryFunction": summaryFunction}
+    res = cc.estimateLengthScaleCounts(countsArr, 100, sampleIDs=("narrow", "copy", "wide", "empty", "rare"), options=opts, **kw)
+    rows = res["sampleResults"]
+
+    assert rows[0]["scaleBP"] == pytest.approx(rows[1]["scaleBP"], rel=1e-12)
+    assert rows[2]["scaleBP"] > 2.0 * rows[0]["scaleBP"]
+    assert rows[3]["status"] == "noPositiveVariance" and rows[3]["CIStatus"] == "noSupport"
+    assert rows[4]["status"] == "estimated" and rows[4]["CIStatus"] == "insufficientBlocks"
+    assert res["pointDefinedSampleIDs"] == ["narrow", "copy", "wide", "rare"] and res["CIStatus"] == "insufficientBlocks"
+
+    # check analytical and FD block IJ against leave-one-block-out jackknife
+    looVec = np.array([
+        cc.estimateLengthScaleCounts(countsArr[np.arange(nBlocks) != i, 2:3], 100, options=opts, **kw)["logScale"]
+        for i in range(nBlocks)
+    ])
+    looSE = float(np.sqrt(((nBlocks - 1) / nBlocks) * np.sum(np.square(looVec - looVec.mean()))))
+    assert rows[2]["CIStatus"] == "ok" and rows[2]["logSE"] == pytest.approx(looSE, rel=0.06)
+
+    agg = cc.estimateLengthScaleCounts(countsArr[:, :4], 100, options=opts, **kw)
+    aggSE = np.linalg.norm(agg["blockInfluenceLog"]) / nBlocks
+    z = norm.isf((1 - confidenceLevel) / 2)
+    assert agg["CIStatus"] == "ok" and agg["logSE"] == pytest.approx(aggSE, rel=1e-12)
+    np.testing.assert_allclose(
+        [agg["CILowerBP"], agg["CIUpperBP"]],
+        [np.exp(agg["logScale"] - z * aggSE), np.exp(agg["logScale"] + z * aggSE)],
+        rtol=1e-12,
+    )
+    assert cc.estimateLengthScaleCounts(countsArr[:1, :1], 100, options=opts)["CIStatus"] == "insufficientBlocks"
+    json.dumps(res, allow_nan=False)
+    np.testing.assert_array_equal(countsArr, savedArr)

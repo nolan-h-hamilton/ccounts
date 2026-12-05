@@ -38,7 +38,7 @@ from .genomes import (
     assemblyBlacklistRanges,
 )
 
-__version__ = "0.6.0b0"
+__version__ = "0.7.0b0"
 
 __all__ = [
     "InputError",
