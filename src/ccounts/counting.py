@@ -671,20 +671,11 @@ class Reader:
         bedGraphCounts=False,
         summaryFunction=np.mean,
     ):
-        r"""Estimate a length scale for enriched regions
-
-        * Detect enriched regions according to a local vs. background heuristic
-          at multiple filter widths.
-        * For each enriched bin, record the largest filter width under which
-          it qualified as enriched.
-        * Return the average of these maximal filter widths.
-
-        Confidence intervals use a fast infinitesimal jackknife (IJ) standard error
-        from the genomic blocks and a normal approximation.
+        r"""Estimate a characteristic length scale for enriched genomic regions.
 
         References
         ----------
-        Harmanci, Rozowsky and Gerstein (2014), MUSIC.
+        Harmanci, Rozowsky and Gerstein (2014), MUSIC (`method="music"`).
         https://doi.org/10.1186/s13059-014-0474-3
         """
         self._checkOpen()
