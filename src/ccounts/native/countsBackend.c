@@ -1055,7 +1055,8 @@ static void ccFinishCount(ccWork *work) {
 
 int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
             int64_t start, int64_t end, int64_t binSize, const ccOptions *options,
-            double *values, double *mass, size_t count, const char **error) {
+            double *values, double *mass, size_t count,
+            int64_t *rangeStart, int64_t *rangeEnd, const char **error) {
     ccWork work = {0};
     int status, tid, parsed;
     int64_t left, right, j, first, last, binStart, binEnd;
@@ -1073,6 +1074,9 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
     work.mass = mass;
     work.count = count;
     work.rangeStart = -1;
+
+    if (rangeStart) *rangeStart = 0;
+    if (rangeEnd) *rangeEnd = 0;
 
     if (source->kind == 2) {
         tid = tbx_name2id(source->tabix, chromosome);
@@ -1098,6 +1102,9 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
                 break;
             }
 
+            if (work.rangeStart < 0 || left < work.rangeStart) work.rangeStart = left;
+            if (right > work.rangeEnd) work.rangeEnd = right;
+
             left = ccMax(start, left);
             right = ccMin(end, right);
             if (right <= left) continue;
@@ -1108,7 +1115,6 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
             for (j = first; j <= last; ++j) {
                 binStart = start + j * binSize;
                 binEnd = ccMin(binStart + binSize, chromosomeLength);
-                //
                 values[j] += value *
                     ((double)(ccMin(right, binEnd) - ccMax(left, binStart)) /
                      (double)(binEnd - binStart));
@@ -1119,6 +1125,8 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
         hts_itr_destroy(iterator);
 
         if (status < -1) return *error ? -1 : ccFail(error, ccInputReadFailed);
+        if (rangeStart) *rangeStart = work.rangeStart < 0 ? 0 : work.rangeStart;
+        if (rangeEnd) *rangeEnd = work.rangeStart < 0 ? 0 : work.rangeEnd;
         return 0;
     }
 
@@ -1126,6 +1134,10 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
     status = ccVisit(
         source, chromosome, chromosomeLength, start, end, options, &work, 0, error);
     ccFinishCount(&work);
+    if (status == 0) {
+        if (rangeStart) *rangeStart = work.rangeStart < 0 ? 0 : work.rangeStart;
+        if (rangeEnd) *rangeEnd = work.rangeStart < 0 ? 0 : work.rangeEnd;
+    }
     return status;
 }
 
@@ -1133,6 +1145,7 @@ int ccRegionTotals(ccSource *source, const char *chromosome, int64_t chromosomeL
                    int64_t start, int64_t end, const ccOptions *options,
                    ccTotals *totals, const char **error) {
     ccWork work = {0};
+    int status;
 
     if (source->kind == 2) return ccFail(error, ccInvalidUnits);
 
@@ -1141,8 +1154,13 @@ int ccRegionTotals(ccSource *source, const char *chromosome, int64_t chromosomeL
     work.totals = totals;
     work.rangeStart = -1;
 
-    return ccVisit(
+    status = ccVisit(
         source, chromosome, chromosomeLength, start, end, options, &work, 1, error);
+    if (status == 0) {
+        totals->rangeStart = work.rangeStart < 0 ? 0 : work.rangeStart;
+        totals->rangeEnd = work.rangeStart < 0 ? 0 : work.rangeEnd;
+    }
+    return status;
 }
 
 /**
@@ -1205,14 +1223,19 @@ static void ccVisitFragmentsBatch(ccFragmentTarget *targets, ccWork *work,
 
     for (size_t i = 0; i < targetCount; ++i) {
         if (!targets[i].error) targets[i].error = scanError;
-        if (owned) work[i].totals->scannedRecords = scannedRecords;
+        if (owned) {
+            work[i].totals->scannedRecords = scannedRecords;
+            work[i].totals->rangeStart = work[i].rangeStart < 0 ? 0 : work[i].rangeStart;
+            work[i].totals->rangeEnd = work[i].rangeStart < 0 ? 0 : work[i].rangeEnd;
+        }
     }
 }
 
 int ccFragmentsBatch(ccFragmentTarget *targets, size_t targetCount,
                      const char *chromosome, int64_t chromosomeLength,
                      int64_t start, int64_t end, int64_t binSize, size_t count,
-                     double *values, double *mass, ccTotals *totals, const char **error) {
+                     double *values, double *mass, ccTotals *totals,
+                     int64_t *rangeStarts, int64_t *rangeEnds, const char **error) {
     if (!targetCount || targetCount > SIZE_MAX / sizeof(ccWork))
         return ccFail(error, ccAllocationFailed);
 
@@ -1238,7 +1261,15 @@ int ccFragmentsBatch(ccFragmentTarget *targets, size_t targetCount,
         }
     }
 
-    if (!status) ccVisitFragmentsBatch(targets, work, targetCount, chromosome, totals != NULL);
+    if (!status) {
+        ccVisitFragmentsBatch(targets, work, targetCount, chromosome, totals != NULL);
+        if (!totals && rangeStarts && rangeEnds) {
+            for (size_t j = 0; j < targetCount; ++j) {
+                rangeStarts[j] = work[j].rangeStart < 0 ? 0 : work[j].rangeStart;
+                rangeEnds[j] = work[j].rangeStart < 0 ? 0 : work[j].rangeEnd;
+            }
+        }
+    }
     if (!totals) while (i > 0) ccFinishCount(&work[--i]);
     free(work);
     return status;

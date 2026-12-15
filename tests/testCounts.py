@@ -44,7 +44,21 @@ def testFixtureCountsAndNormalization(countSources, mode, values, mass, dtype):
     ]
 
     with cc.openSources(sources, grid, dtype=dtype) as reader:
-        whole = reader.readRegion("chr1", 0, 115, returnRawNoiseMass=True)
+        assert not any(
+            reader.hasCachedChromRange(name, "chr1") for name in reader.sampleIDs
+        )
+        # verify chromRange cache from libraryTotals and full readRegion
+        if dtype == "float32":
+            reader.libraryTotals(chromosomes=["chr1"])
+        else:
+            whole = reader.readRegion("chr1", 0, 115, returnRawNoiseMass=True)
+        assert all(
+            reader.hasCachedChromRange(name, "chr1")
+            and reader.chromRange(name, "chr1") == (5, 115)
+            for name in reader.sampleIDs
+        )
+        if dtype == "float32":
+            whole = reader.readRegion("chr1", 0, 115, returnRawNoiseMass=True)
 
         np.testing.assert_allclose(whole.values, [values] * 2, rtol=2e-7)
         np.testing.assert_allclose(whole.rawNoiseMass, [mass] * 2, rtol=2e-7)
@@ -62,6 +76,11 @@ def testFixtureCountsAndNormalization(countSources, mode, values, mass, dtype):
                 220,
                 "exact",
             )
+            assert set(record["metadata"]["chromosomes"]["chr1"]) == {
+                "scannedRecords",
+                "eventMass",
+                "spanBP",
+            }
 
         for width in (1, 2):
             pieces = list(
@@ -713,6 +732,11 @@ def testH5ADSelectionAndTotals(storage):
             assert info["chromosomeSizes"] == {"chr1": 115}
             assert reader.grid.chromosomeSizes == {"chr1": 115, "chr2": 115}
 
+            totals = reader.libraryTotals(chromosomes=["chr1"])
+            assert totals.records["s"]["eventMass"] == sum(expected)
+            with pytest.raises(cc.SourceError, match="Unknown source or chromosome"):
+                reader.libraryTotals(chromosomes=["chr2"])
+
             for query, kwargs in (
                 (reader.sourceRange, {"flagExclude": 3844}),
                 (reader.chromRange, {}),
@@ -722,11 +746,6 @@ def testH5ADSelectionAndTotals(storage):
                     cc.SourceError, match="Unknown source or chromosome"
                 ):
                     query("s", "chr2", **kwargs)
-
-            totals = reader.libraryTotals(chromosomes=["chr1"])
-            assert totals.records["s"]["eventMass"] == sum(expected)
-            with pytest.raises(cc.SourceError, match="Unknown source or chromosome"):
-                reader.libraryTotals(chromosomes=["chr2"])
 
 
 def testCommonFeatureTerritoryAndSelectedTotals(countSources, tmp_path):

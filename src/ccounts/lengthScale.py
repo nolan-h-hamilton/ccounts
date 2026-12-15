@@ -955,8 +955,7 @@ class LengthScaleOptions:
     Attributes
     ----------
     method : str
-        Length-scale estimator:
-
+        Length-scale estimator method: either `"dob"` (default) or `"music"`.
     binSizeBP : int or None
         Bin size in bp used for length scale estimation. This parameter only controls
         bin sizes for length scale estimation and not necessarily the Reader's.
