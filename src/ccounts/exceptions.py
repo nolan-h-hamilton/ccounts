@@ -60,6 +60,25 @@ class NativeError(_Message, ValueError):
     defaultMessage = "Operation failed"
 
 
+class NegativeBedGraphError(NativeError):
+    def __init__(self, path, row, value, chromosome, indexed):
+        self.path = path
+        self.row = row
+        self.value = value
+        self.chromosome = chromosome
+        self.indexed = indexed
+        location = (
+            f"row {row} of {chromosome}"
+            if indexed
+            else f"file row {row} ({chromosome})"
+        )
+        super().__init__(f"Negative bedGraph value ({value:g}) at {location} in {path}")
+
+    def __reduce__(self):
+        args = self.path, self.row, self.value, self.chromosome, self.indexed
+        return type(self), args
+
+
 class OperationError(_Message, RuntimeError):
     defaultMessage = NativeError.defaultMessage
 

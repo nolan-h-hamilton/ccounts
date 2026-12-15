@@ -28,6 +28,21 @@ typedef struct {
     ccOptions options;
     const char *error;
 } ccFragmentTarget;
+typedef struct {
+    const char *chromosome;
+    int64_t length;
+    int64_t lastEnd;
+    double *weightedSum;
+    double *weightedSumSquares;
+    int64_t *coveredBP;
+    uint8_t *invalidMask;
+} ccBedGraphTarget;
+
+int ccReadBedGraphMoments(const char *path, const char *indexPath,
+                          ccBedGraphTarget *targets, size_t targetCount,
+                          int64_t binSize, int requireNonnegative, int strict, int threads,
+                          size_t *negativeTarget, int64_t *row, double *negativeValue,
+                          const char **error);
 
 int ccOpen(const char *path, int kind, const char *allowPath, const char *tag,
            int threads, ccSource **out, const char **error);

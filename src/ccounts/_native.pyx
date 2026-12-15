@@ -6,6 +6,7 @@ from .exceptions import (
     EstimateWarning,
     InputError,
     NativeError,
+    NegativeBedGraphError,
     NumericalError,
     OperationError,
     OutputExistsError,
@@ -16,7 +17,7 @@ from time import perf_counter
 cimport numpy as cnp
 from cpython.pyport cimport PY_SSIZE_T_MAX
 from ._checks cimport _checkLogValues
-from libc.stdint cimport int64_t, uint64_t, uint16_t, uint32_t
+from libc.stdint cimport int64_t, uint64_t, uint8_t, uint16_t, uint32_t
 from libc.math cimport log, log1p, fabs, fmax
 from libc.stdlib cimport calloc, free
 
@@ -44,6 +45,16 @@ cdef extern from "native/countsBackend.h":
         ccSource *source
         ccOptions options
         const char *error
+    ctypedef struct ccBedGraphTarget:
+        const char *chromosome
+        int64_t length
+        double *weightedSum
+        double *weightedSumSquares
+        int64_t *coveredBP
+        uint8_t *invalidMask
+    int ccReadBedGraphMoments(const char *, const char *, ccBedGraphTarget *, size_t,
+                              int64_t, int, int, int, size_t *, int64_t *, double *,
+                              const char **) nogil
     int ccOpen(const char *, int, const char *, const char *, int, ccSource **, const char **) nogil
     void ccClose(ccSource *) noexcept nogil
     int ccChromosomeCount(ccSource *) nogil
@@ -136,6 +147,64 @@ cdef void _raise(int status, const char *error) except *:
         if error != NULL:
             raise NativeError((<bytes>error).decode("utf-8"))
         raise OperationError()
+
+def _readBedGraphMoments(path, index, grid, tuple chromosomes not None,
+                         bint requireNonnegative, bint strict, int threads):
+    from .counting import BedGraphMoments
+
+    cdef bytes pathBytes = path.encode("utf-8")
+    cdef bytes indexBytes
+    cdef const char *pathPointer = pathBytes
+    cdef const char *indexPointer = NULL
+    cdef const char *error = NULL
+    cdef int64_t binSize = grid.binSizeBP, length
+    cdef size_t negativeTarget = 0
+    cdef int64_t negativeRow = 0
+    cdef double negativeValue = 0.0
+    cdef Py_ssize_t i, count, n = len(chromosomes)
+    cdef int status
+    cdef ccBedGraphTarget *targets
+    cdef cnp.ndarray values, squares, coverage, invalid
+    if index is not None:
+        indexBytes = index.encode("utf-8")
+        indexPointer = indexBytes
+    if binSize <= 0 or not n:
+        raise InputError(kind="grid")
+    names = [chrom.encode("utf-8") for chrom in chromosomes]
+    result = {}
+    targets = <ccBedGraphTarget *>calloc(n, sizeof(ccBedGraphTarget))
+    if targets == NULL:
+        raise AllocationError()
+    try:
+        for i in range(n):
+            chrom = chromosomes[i]
+            length = grid.chromosomeSizes[chrom]
+            if length <= 0 or chrom in result:
+                raise InputError(kind="grid")
+            count = 1 + (length - 1) // binSize
+            values = np.zeros(count, dtype=np.float64)
+            squares = np.zeros(count, dtype=np.float64)
+            coverage = np.zeros(count, dtype=np.int64)
+            invalid = np.zeros(count, dtype=np.bool_)
+            result[chrom] = BedGraphMoments(values, squares, coverage, invalid)
+            targets[i].chromosome = names[i]
+            targets[i].length = length
+            targets[i].weightedSum = <double *>values.data
+            targets[i].weightedSumSquares = <double *>squares.data
+            targets[i].coveredBP = <int64_t *>coverage.data
+            targets[i].invalidMask = <uint8_t *>invalid.data
+        with nogil:
+            status = ccReadBedGraphMoments(
+                pathPointer, indexPointer, targets, n, binSize, requireNonnegative,
+                strict, threads, &negativeTarget, &negativeRow, &negativeValue, &error)
+        if negativeRow:
+            raise NegativeBedGraphError(path, negativeRow, negativeValue,
+                                        chromosomes[negativeTarget], index is not None)
+        _raise(status, error)
+        return result
+    finally:
+        free(targets)
+
 
 cdef class NativeSource:
     cdef ccSource *_source

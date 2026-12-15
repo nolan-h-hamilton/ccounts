@@ -12,6 +12,90 @@ import ccounts as cc
 from ccounts import _native
 
 
+def testBedGraphMoments(tmp_path):
+    grid = cc.GridSpec({"chr1": 555, "chr2": 200, "chr3": 40}, 100)
+    raw = tmp_path / "signal.bedGraph"
+    raw.write_text(
+        "# signal\n"
+        "chr1\t0\t50\t8\n"
+        "chr1\t100\t200\t0\n"
+        "chr1\t300\t350\t-2\n"
+        "chr1\t350\t400\t4\n"
+        "chr1\t400\t410\t3\n"
+        "chr1\t415\t515\tnan\n"
+        "chr1\t515\t555\t1\n"
+        "chr2\t5\t145\t2\n"
+    )
+    compressed = tmp_path / "signal.gz"
+    compressed.write_bytes(gzip.compress(raw.read_bytes()))
+    paths = [raw, compressed]
+    for csi in (False, True):
+        indexed = tmp_path / f"signal{int(csi)}.bgz"
+        pysam.tabix_compress(str(raw), str(indexed))
+        pysam.tabix_index(str(indexed), preset="bed", csi=csi)
+        paths.append(indexed)
+        with pytest.raises(cc.NativeError, match="Invalid bedGraph"):
+            cc.openSources([cc.SourceSpec(indexed, "BEDGRAPH", "s")], grid)
+
+    for path in paths:
+        tracks = cc.readBedGraphMoments(path, grid)
+        signal = tracks["chr1"]
+        np.testing.assert_array_equal(signal.weightedSum, [400, 0, 0, 100, 30, 40])
+        np.testing.assert_array_equal(
+            signal.weightedSumSquares, [3200, 0, 0, 1000, 90, 40]
+        )
+        np.testing.assert_array_equal(signal.coveredBP, [50, 100, 0, 100, 10, 40])
+        np.testing.assert_array_equal(signal.invalidMask, [0, 0, 0, 0, 1, 1])
+        assert signal.invalidMask.dtype == np.bool_
+        assert not tracks["chr3"].coveredBP.any()
+        with pytest.raises(cc.NegativeBedGraphError, match="Negative") as exc:
+            cc.readBedGraphMoments(path, grid, requireNonnegative=True)
+        error = exc.value
+        assert error.value == -2 and error.row == (3 if cc.bedGraphIndex(path) else 4)
+        selected = cc.readBedGraphMoments(
+            path, grid, chromosomes=["chr2"], requireNonnegative=True
+        )
+        assert tuple(selected) == ("chr2",)
+        np.testing.assert_array_equal(selected["chr2"].coveredBP, [95, 45])
+
+    for row in ("50\t120\t2", "100\t110\tbad", "100\t556\t2"):
+        raw.write_text(f"chr1\t0\t100\t1\nchr1\t{row}\n")
+        with pytest.raises(cc.NativeError, match="Invalid bedGraph"):
+            cc.readBedGraphMoments(raw, grid)
+
+    raw.write_text("chr3 5 45 2 extra\nchr3 -10 10 4\nchr3 40 55 -1\n")
+    clipped = cc.readBedGraphMoments(raw, grid, strict=False, requireNonnegative=True)
+    assert clipped["chr3"].coveredBP[0] == 45
+    assert clipped["chr3"].weightedSum[0] == 110
+
+
+def testBedGraphSelection(tmp_path):
+    grid = cc.GridSpec({"chr1": 10, "chr2": 10, "chr3": 10}, 10)
+    raw = tmp_path / "signal.bedGraph"
+    raw.write_text("chr1\t0\t1\tbad\nchr2\t0\t0\t1\nchr3\t0\t08\t-2\n")
+    indexed = cc.prepareIndex(raw, "BEDGRAPH", targetPath=tmp_path / "signal.bgz")
+    for path in (raw, indexed):
+        signal = cc.readBedGraphMoments(path, grid, chromosomes=["chr3"])["chr3"]
+        assert signal.coveredBP[0] == 8 and signal.weightedSum[0] == -16
+        with pytest.raises(cc.NativeError, match="Invalid bedGraph"):
+            cc.readBedGraphMoments(path, grid, chromosomes=["chr2"])
+        with pytest.raises(cc.NegativeBedGraphError) as exc:
+            cc.readBedGraphMoments(
+                path, grid, chromosomes=["chr3"], requireNonnegative=True
+            )
+        assert exc.value.chromosome == "chr3"
+        assert ("row 1 of chr3" if path == indexed else "file row 3") in str(exc.value)
+
+
+def testBedGraphRejectsCRAM(tmp_path):
+    path = tmp_path / "input.cram"
+    header = {"SQ": [{"SN": "chr1", "LN": 10}]}
+    with pysam.AlignmentFile(path, "wc", header=header, format_options=[b"no_ref=1"]):
+        pass
+    with pytest.raises(cc.NativeError, match="Invalid bedGraph"):
+        cc.readBedGraphMoments(path, cc.GridSpec({"chr1": 10}))
+
+
 @pytest.mark.parametrize(
     "mode,values,mass",
     [

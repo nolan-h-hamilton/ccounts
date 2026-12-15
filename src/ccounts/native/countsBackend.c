@@ -742,27 +742,196 @@ static int ccVisit(ccSource *source, const char *chromosome, int64_t chromosomeL
     return 0;
 }
 
-static int ccBedGraphLine(char *line, char **chromosome, int64_t *start,
-                           int64_t *end, double *value, const char **error) {
-    char *fields[5], *stop;
-    int n;
+typedef enum { ccFiniteTrack, ccMaskedTrack, ccWeightedIntervals } ccBedGraphMode;
 
-    if (ccMeta(line)) return 0;
+static int ccBedGraphColumns(char *line, char **fields, int strict) {
+    if (strict && ccMeta(line)) return 0;
+    int n = ccColumns(line, fields, strict ? 5 : 4);
+    return n && fields[0][0] != '#' ? n : 0;
+}
 
-    n = ccColumns(line, fields, 5);
-    if (n != 4 ||
-            ccParseCoordinate(fields[1], start) ||
-            ccParseCoordinate(fields[2], end) ||
-            *end <= *start)
-        return ccFail(error, ccInvalidBEDGRAPH);
+static int ccBedGraphValues(char **fields, int n, int64_t *start, int64_t *end,
+                            double *value, ccBedGraphMode mode, const char **error) {
+    char *stop;
+    const char *left, *right;
+    int strict = mode != ccWeightedIntervals;
+
+    if (n != 4) goto invalid;
+    left = fields[1];
+    right = fields[2];
+    if (ccParseInteger(&left, start) || ccParseInteger(&right, end) ||
+            (strict && (*start < 0 || *end <= *start))) goto invalid;
 
     errno = 0;
     *value = strtod(fields[3], &stop);
-    if (stop == fields[3] || *stop || !isfinite(*value))
-        return ccFail(error, ccInvalidBEDGRAPH);
+    if (stop == fields[3] || *stop || (mode == ccFiniteTrack && !isfinite(*value)))
+        goto invalid;
 
-    *chromosome = fields[0];
     return 1;
+
+invalid:
+    // A numeric row can use track or browser as its chromosome name.
+    if (!strict && (!strcmp(fields[0], "track") || !strcmp(fields[0], "browser")))
+        return 0;
+    return ccFail(error, ccInvalidBEDGRAPH);
+}
+
+static int ccBedGraphLine(char *line, char **chromosome, int64_t *start,
+                          int64_t *end, double *value, const char **error) {
+    char *fields[5];
+    int n = ccBedGraphColumns(line, fields, 1);
+    if (!n) return 0;
+    *chromosome = fields[0];
+    return ccBedGraphValues(fields, n, start, end, value, ccFiniteTrack, error);
+}
+
+static inline int ccBinBedGraph(int64_t left, int64_t right, double value,
+                               int64_t start, int64_t end, int64_t binSize,
+                               double *values, ccBedGraphTarget *target,
+                               int strict, const char **error) {
+    left = ccMax(start, left);
+    right = ccMin(end, right);
+    if (right <= left) return 0;
+    int64_t first = (left - start) / binSize;
+    int64_t last = (right - 1 - start) / binSize;
+    if (target && !isfinite(value)) {
+        memset(target->invalidMask + first, 1, (size_t)(last - first + 1));
+        return 0;
+    }
+    for (int64_t j = first; j <= last; ++j) {
+        int64_t binStart = start + j * binSize;
+        int64_t binEnd = ccMin(binStart + binSize, end);
+        int64_t overlap = ccMin(right, binEnd) - ccMax(left, binStart);
+        if (target) {
+            // Round each product to double independently of the sum, even with FMA.
+            volatile double weighted = value * overlap;
+            volatile double weightedSquare = value * value * overlap;
+            target->weightedSum[j] += weighted;
+            target->weightedSumSquares[j] += weightedSquare;
+            target->coveredBP[j] += overlap;
+            if (strict && !isfinite(target->weightedSumSquares[j]))
+                return ccFail(error, ccInvalidNumerics);
+        } else {
+            values[j] += value * ((double)overlap / (double)(binEnd - binStart));
+        }
+    }
+    return 0;
+}
+
+int ccReadBedGraphMoments(const char *path, const char *indexPath,
+                          ccBedGraphTarget *targets, size_t targetCount,
+                          int64_t binSize, int requireNonnegative, int strict, int threads,
+                          size_t *negativeTarget, int64_t *row, double *negativeValue,
+                          const char **error) {
+    htsFile *file = hts_open(path, "r");
+    tbx_t *tabix = NULL;
+    hts_itr_t *iterator = NULL;
+    kstring_t line = {0, 0, NULL}, skipped = {0, 0, NULL};
+    ccBedGraphTarget *target = NULL;
+    int status, result = -1;
+
+    if (!file) return ccFail(error, ccInputOpenFailed);
+    const htsFormat *format = hts_get_format(file);
+    if ((format->format != bed && format->format != text_format &&
+         format->format != empty_format) ||
+        (format->compression != no_compression && format->compression != gzip &&
+         format->compression != bgzf)) {
+        *error = ccInvalidBEDGRAPH;
+        goto cleanup;
+    }
+    if (threads > 1 && hts_set_threads(file, threads) != 0) {
+        *error = ccThreadsFailed;
+        goto cleanup;
+    }
+    if (indexPath) {
+        if (format->compression != bgzf ||
+            !(tabix = tbx_index_load2(path, indexPath))) {
+            *error = ccInputQueryFailed;
+            goto cleanup;
+        }
+        // Queries start at zero. Select by start so decimal ends like 08 and
+        // empty intervals reach the bedGraph parser even if Tabix reads end as 0.
+        tabix->conf.ec = tabix->conf.bc;
+    }
+
+    // A stream visits all selected chromosomes in one pass.
+    for (size_t i = 0; i < (tabix ? targetCount : 1); ++i) {
+        int64_t lineNumber = 0;
+        if (tabix) {
+            target = &targets[i];
+            int tid = tbx_name2id(tabix, target->chromosome);
+            if (tid < 0) continue;
+            iterator = tbx_itr_queryi(tabix, tid, 0, strict ? HTS_POS_MAX : target->length);
+            if (!iterator) {
+                *error = ccInputQueryFailed;
+                goto cleanup;
+            }
+        }
+        while ((status = iterator ? tbx_itr_next(file, tabix, iterator, &line)
+                                  : hts_getline(file, '\n', &line)) >= 0) {
+            char *fields[5];
+            int64_t left, right;
+            double value;
+            ++lineNumber;
+            int n = ccBedGraphColumns(line.s, fields, strict);
+            if (!n) continue;
+            char *chromosome = fields[0];
+            if (!tabix && (!target || strcmp(target->chromosome, chromosome))) {
+                if (skipped.l && !strcmp(skipped.s, chromosome)) continue;
+                target = NULL;
+                for (size_t k = 0; k < targetCount; ++k) {
+                    if (!strcmp(targets[k].chromosome, chromosome)) {
+                        target = &targets[k];
+                        break;
+                    }
+                }
+                if (!target) {
+                    skipped.l = 0;
+                    if (kputs(chromosome, &skipped) < 0) {
+                        *error = ccAllocationFailed;
+                        goto cleanup;
+                    }
+                    continue;
+                }
+            }
+            int parsed = ccBedGraphValues(
+                fields, n, &left, &right, &value,
+                strict ? ccMaskedTrack : ccWeightedIntervals, error);
+            if (parsed < 0) goto cleanup;
+            if (!parsed) continue;
+            if ((strict && (left < target->lastEnd || right > target->length)) ||
+                (tabix && strcmp(target->chromosome, chromosome))) {
+                *error = ccInvalidBEDGRAPH;
+                goto cleanup;
+            }
+            if (right <= 0 || left >= target->length || right <= left) continue;
+            if (requireNonnegative && isfinite(value) && value < 0) {
+                *negativeTarget = target - targets;
+                *row = lineNumber;
+                *negativeValue = value;
+                *error = ccNegativeBedGraph;
+                goto cleanup;
+            }
+            target->lastEnd = right;
+            if (ccBinBedGraph(left, right, value, 0, target->length, binSize,
+                              NULL, target, strict, error)) goto cleanup;
+        }
+        if (status < -1) {
+            *error = ccInputReadFailed;
+            goto cleanup;
+        }
+        if (iterator) hts_itr_destroy(iterator);
+        iterator = NULL;
+    }
+    result = 0;
+
+cleanup:
+    if (iterator) hts_itr_destroy(iterator);
+    if (tabix) tbx_destroy(tabix);
+    free(skipped.s);
+    free(line.s);
+    if (hts_close(file) != 0 && !result) return ccFail(error, ccInputReadFailed);
+    return result;
 }
 
 static int ccValidateBedGraph(ccSource *source, const char *path,
@@ -1059,7 +1228,7 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
             int64_t *rangeStart, int64_t *rangeEnd, const char **error) {
     ccWork work = {0};
     int status, tid, parsed;
-    int64_t left, right, j, first, last, binStart, binEnd;
+    int64_t left, right;
     double value;
     char *recordChromosome;
     kstring_t line = {0, 0, NULL};
@@ -1105,20 +1274,7 @@ int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
             if (work.rangeStart < 0 || left < work.rangeStart) work.rangeStart = left;
             if (right > work.rangeEnd) work.rangeEnd = right;
 
-            left = ccMax(start, left);
-            right = ccMin(end, right);
-            if (right <= left) continue;
-
-            first = (left - start) / binSize;
-            last = (right - 1 - start) / binSize;
-
-            for (j = first; j <= last; ++j) {
-                binStart = start + j * binSize;
-                binEnd = ccMin(binStart + binSize, chromosomeLength);
-                values[j] += value *
-                    ((double)(ccMin(right, binEnd) - ccMax(left, binStart)) /
-                     (double)(binEnd - binStart));
-            }
+            ccBinBedGraph(left, right, value, start, end, binSize, values, NULL, 1, error);
         }
 
         free(line.s);

@@ -51,6 +51,52 @@ def _locked(method):
 
 
 @dataclass(frozen=True)
+class BedGraphMoments:
+    # Each finite interval contributes its overlap in bp times x and x².
+    weightedSum: np.ndarray
+    weightedSumSquares: np.ndarray
+    coveredBP: np.ndarray
+    # Nonfinite intervals flag every bin they touch and contribute no weight.
+    invalidMask: np.ndarray
+
+
+def bedGraphIndex(path) -> str | None:
+    for ext in (".csi", ".tbi"):
+        index = f"{path}{ext}"
+        if Path(index).is_file():
+            return index
+    return None
+
+
+def readBedGraphMoments(
+    path,
+    grid: GridSpec,
+    *,
+    chromosomes=None,
+    requireNonnegative=False,
+    # With strict=False each interval contributes independently within the grid.
+    strict=True,
+    threads=1,
+) -> dict[str, BedGraphMoments]:
+    from . import _native
+
+    if not isinstance(grid, GridSpec):
+        raise InputError(kind="grid")
+    if type(requireNonnegative) is not bool:
+        raise InputError(kind="option", context="requireNonnegative")
+    if type(strict) is not bool:
+        raise InputError(kind="option", context="strict")
+    threads = checkedInteger(threads, "threads", 1, 65535)
+    selected = selectedSamples(chromosomes, grid.chromosomeSizes)
+    path = str(Path(path))
+    if "\0" in path:
+        raise SourceError(kind="file")
+    return _native._readBedGraphMoments(
+        path, bedGraphIndex(path), grid, selected, requireNonnegative, strict, threads
+    )
+
+
+@dataclass(frozen=True)
 class CountBlock:
     values: np.ndarray
     sampleIDs: tuple

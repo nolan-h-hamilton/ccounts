@@ -19,6 +19,7 @@ static const char ccInvalidCounts[] = "Fragment support requires positive intege
 static const char ccInvalidRegion[] = "Invalid genomic region";
 static const char ccInvalidFile[] = "Invalid input file";
 static const char ccInvalidBEDGRAPH[] = "Invalid bedGraph input";
+static const char ccNegativeBedGraph[] = "Negative bedGraph value";
 static const char ccInvalidUnits[] = "Event units unavailable";
 static const char ccNoEstimate[] = "Read length estimate unavailable";
 static const char ccClosedSource[] = "Source handle is not initialized";

@@ -15,7 +15,14 @@ from .lengthScale import (
     correctMappabilityCounts,
     estimateLengthScaleCounts,
 )
-from .counting import CountBlock, Reader, openSources
+from .counting import (
+    BedGraphMoments,
+    CountBlock,
+    Reader,
+    bedGraphIndex,
+    openSources,
+    readBedGraphMoments,
+)
 from .normalization import LibraryTotals, Normalization, estimateSizeFactors
 from .transforms import logTransform
 from .exceptions import (
@@ -26,6 +33,7 @@ from .exceptions import (
     EstimateError,
     NumericalError,
     NativeError,
+    NegativeBedGraphError,
     OperationError,
     DependencyError,
     OutputExistsError,
@@ -48,6 +56,7 @@ __all__ = [
     "EstimateError",
     "NumericalError",
     "NativeError",
+    "NegativeBedGraphError",
     "OperationError",
     "DependencyError",
     "OutputExistsError",
@@ -64,6 +73,9 @@ __all__ = [
     "GridSpec",
     "SourceSpec",
     "CountBlock",
+    "BedGraphMoments",
+    "bedGraphIndex",
+    "readBedGraphMoments",
     "Reader",
     "LibraryTotals",
     "Normalization",
