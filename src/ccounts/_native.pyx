@@ -38,6 +38,8 @@ cdef extern from "native/countsBackend.h":
         uint64_t scannedRecords
         double eventMass
         double spanBP
+        int64_t rangeStart
+        int64_t rangeEnd
     ctypedef struct ccFragmentTarget:
         ccSource *source
         ccOptions options
@@ -48,12 +50,13 @@ cdef extern from "native/countsBackend.h":
     const char *ccChromosomeName(ccSource *, int) nogil
     int64_t ccChromosomeLength(ccSource *, int) nogil
     int ccCount(ccSource *, const char *, int64_t, int64_t, int64_t, int64_t,
-                const ccOptions *, double *, double *, size_t, const char **) nogil
+                const ccOptions *, double *, double *, size_t,
+                int64_t *, int64_t *, const char **) nogil
     int ccRegionTotals(ccSource *, const char *, int64_t, int64_t, int64_t,
                        const ccOptions *, ccTotals *, const char **) nogil
     int ccFragmentsBatch(ccFragmentTarget *, size_t, const char *, int64_t,
                          int64_t, int64_t, int64_t, size_t, double *, double *,
-                         ccTotals *, const char **) nogil
+                         ccTotals *, int64_t *, int64_t *, const char **) nogil
     int ccRegionEndpointTotal(ccSource *, const char *, int64_t, const int64_t *,
                               size_t, const ccOptions *, double *, const char **) nogil
     int ccInspect(ccSource *, const ccOptions *, int, int *, const char **) nogil
@@ -200,10 +203,13 @@ cdef class NativeSource:
                 ccClose(self._source)
             self._source = NULL
 
-    def countRegion(self, chromosome, int64_t start, int64_t end, int64_t binSizeBP, options, returnRawNoiseMass=False):
+    def countRegion(self, chromosome, int64_t start, int64_t end, int64_t binSizeBP, options, returnRawNoiseMass=False, bint returnRange=False):
         cdef bytes name = chromosome.encode("utf-8")
         cdef const char *namePointer = name
         cdef int64_t length
+        cdef int64_t rangeStart = 0, rangeEnd = 0
+        cdef int64_t *rangeStartPointer = &rangeStart if returnRange else NULL
+        cdef int64_t *rangeEndPointer = &rangeEnd if returnRange else NULL
         cdef Py_ssize_t count
         cdef ccOptions parsed = _options(options)
         cdef int status
@@ -222,8 +228,11 @@ cdef class NativeSource:
             massPointer = <double *>mass.data
         with nogil:
             status = ccCount(self._source, namePointer, length, start, end, binSizeBP, &parsed,
-                             <double *>values.data, massPointer, count, &error)
+                             <double *>values.data, massPointer, count,
+                             rangeStartPointer, rangeEndPointer, &error)
         _raise(status, error)
+        if returnRange:
+            return values, (mass if returnRawNoiseMass else None), (int(rangeStart), int(rangeEnd))
         return values, mass if returnRawNoiseMass else None
 
     def totalsRegion(self, chromosome, int64_t start, int64_t end, options):
@@ -240,7 +249,13 @@ cdef class NativeSource:
         with nogil:
             status = ccRegionTotals(self._source, namePointer, length, start, end, &parsed, &totals, &error)
         _raise(status, error)
-        return {"scannedRecords": int(totals.scannedRecords), "eventMass": totals.eventMass, "spanBP": totals.spanBP}
+        return {
+            "scannedRecords": int(totals.scannedRecords),
+            "eventMass": totals.eventMass,
+            "spanBP": totals.spanBP,
+            "rangeStart": int(totals.rangeStart),
+            "rangeEnd": int(totals.rangeEnd),
+        }
 
     def regionEndpointTotal(self, chromosome,
                             cnp.ndarray[cnp.int64_t, ndim=2, mode="c"] intervals not None,
@@ -366,7 +381,7 @@ cdef class NativeSource:
 
 
 def _fragmentsBatch(tuple sources not None, tuple options not None, chromosome, int64_t start,
-                    int64_t end, int64_t binSizeBP=0, bint returnRawNoiseMass=False):
+                    int64_t end, int64_t binSizeBP=0, bint returnRawNoiseMass=False, bint returnRange=False):
     cdef Py_ssize_t rowCount = len(sources), count = 0, row
     cdef NativeSource first, source
     cdef int64_t length
@@ -375,6 +390,8 @@ def _fragmentsBatch(tuple sources not None, tuple options not None, chromosome, 
     cdef const char *error = NULL
     cdef ccFragmentTarget *targets = NULL
     cdef ccTotals *totals = NULL
+    cdef int64_t *rangeStarts = NULL
+    cdef int64_t *rangeEnds = NULL
     cdef cnp.ndarray values, mass
     cdef double *valuesPointer = NULL
     cdef double *massPointer = NULL
@@ -411,6 +428,11 @@ def _fragmentsBatch(tuple sources not None, tuple options not None, chromosome, 
             if returnRawNoiseMass:
                 mass = np.zeros_like(values)
                 massPointer = <double *>mass.data
+            if returnRange:
+                rangeStarts = <int64_t *>calloc(rowCount, sizeof(int64_t))
+                rangeEnds = <int64_t *>calloc(rowCount, sizeof(int64_t))
+                if rangeStarts == NULL or rangeEnds == NULL:
+                    raise AllocationError()
         else:
             totals = <ccTotals *>calloc(rowCount, sizeof(ccTotals))
             if totals == NULL:
@@ -419,7 +441,7 @@ def _fragmentsBatch(tuple sources not None, tuple options not None, chromosome, 
         with nogil:
             status = ccFragmentsBatch(targets, rowCount, namePointer, length, start, end,
                                       binSizeBP, count, valuesPointer, massPointer,
-                                      totals, &error)
+                                      totals, rangeStarts, rangeEnds, &error)
         _raise(status, error)
 
         output = []
@@ -431,11 +453,21 @@ def _fragmentsBatch(tuple sources not None, tuple options not None, chromosome, 
                     "scannedRecords": int(totals[row].scannedRecords),
                     "eventMass": totals[row].eventMass,
                     "spanBP": totals[row].spanBP,
+                    "rangeStart": int(totals[row].rangeStart),
+                    "rangeEnd": int(totals[row].rangeEnd),
                 })
+            elif returnRange:
+                output.append((
+                    values[row],
+                    mass[row] if massPointer != NULL else None,
+                    (int(rangeStarts[row]), int(rangeEnds[row])),
+                ))
             else:
                 output.append((values[row], mass[row] if massPointer != NULL else None))
         return output
     finally:
+        free(rangeEnds)
+        free(rangeStarts)
         free(totals)
         free(targets)
 

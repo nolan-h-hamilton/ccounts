@@ -964,6 +964,16 @@ class Reader:
         return self._sourceRanges[key]
 
     @_locked
+    def hasCachedChromRange(self, sampleID, chromosome):
+        self._checkOpen()
+        if sampleID not in self._info or chromosome not in self.grid.chromosomeSizes:
+            return False
+        info = self._info[sampleID]
+        if info["sourceKind"] == "H5AD":
+            return chromosome in self._handles[sampleID].slices
+        return chromosome in info["chromosomeRanges"]
+
+    @_locked
     def chromRange(self, sampleID, chromosome):
         self._checkOpen()
         if sampleID not in self._info or chromosome not in self.grid.chromosomeSizes:
@@ -1006,6 +1016,11 @@ class Reader:
         *, returnRawNoiseMass=False, countOptions=None,
     ):
         chromosome, start, end = region
+        isFullChrom = (
+            countOptions is None
+            and start == 0
+            and end == self.grid.chromosomeSizes[chromosome]
+        )
         pending = {}
         for sampleID in samples:
             batch = batches.get(sampleID)
@@ -1014,14 +1029,29 @@ class Reader:
                     from ._native import _fragmentsBatch
 
                     members, handles, options = batch
-                    pending.update(
-                        zip(
-                            members,
-                            _fragmentsBatch(
-                                handles, options, *region, binSizeBP, returnRawNoiseMass
-                            ),
-                        )
+                    captureRange = isFullChrom and any(
+                        chromosome not in self._info[m]["chromosomeRanges"]
+                        for m in members
                     )
+                    batchResults = _fragmentsBatch(
+                        handles,
+                        options,
+                        *region,
+                        binSizeBP,
+                        returnRawNoiseMass,
+                        captureRange,
+                    )
+                    for member, item in zip(members, batchResults):
+                        if isinstance(item, NativeError):
+                            pending[member] = item
+                        elif captureRange:
+                            vals, mass, chromRange = item
+                            self._info[member]["chromosomeRanges"].setdefault(
+                                chromosome, chromRange
+                            )
+                            pending[member] = (vals, mass)
+                        else:
+                            pending[member] = item
                 result = pending.pop(sampleID)
                 if isinstance(result, NativeError):
                     raise result
@@ -1037,7 +1067,14 @@ class Reader:
                     info["countOptions"] if countOptions is None else countOptions[sampleID]
                 )
                 hasNoise = returnRawNoiseMass and info["sourceKind"] in ("BAM", "FRAGMENTS")
-                yield handle.countRegion(*region, binSizeBP, options, hasNoise)
+                if isFullChrom and chromosome not in info["chromosomeRanges"]:
+                    vals, mass, chromRange = handle.countRegion(
+                        *region, binSizeBP, options, hasNoise, True
+                    )
+                    info["chromosomeRanges"][chromosome] = chromRange
+                    yield vals, mass
+                else:
+                    yield handle.countRegion(*region, binSizeBP, options, hasNoise)
 
     @_locked
     def readRegion(
@@ -1315,6 +1352,9 @@ class Reader:
 
             if info["selectedCellCount"] == 0:
                 record["metadata"]["selectedCellCount"] = 0
+                if source.sourceKind != "H5AD":
+                    for chromosome in selected:
+                        info["chromosomeRanges"].setdefault(chromosome, (0, 0))
             elif source.sourceKind == "BEDGRAPH":
                 record["eventMass"] = None
                 record["spanBP"] = None
@@ -1346,6 +1386,13 @@ class Reader:
                         evidence = batchTotals[index]
                         if isinstance(evidence, NativeError):
                             raise evidence
+                    rangeStart = evidence.pop("rangeStart", None)
+                    rangeEnd = evidence.pop("rangeEnd", None)
+                    if rangeStart is not None and rangeEnd is not None:
+                        info["chromosomeRanges"][chromosome] = (
+                            int(rangeStart),
+                            int(rangeEnd),
+                        )
                     record["eventMass"] += evidence["eventMass"]
                     record["spanBP"] += evidence["spanBP"]
                     record["metadata"]["chromosomes"][chromosome] = evidence

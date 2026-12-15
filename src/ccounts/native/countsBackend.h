@@ -20,6 +20,8 @@ typedef struct {
     uint64_t scannedRecords;
     double eventMass;
     double spanBP;
+    int64_t rangeStart;
+    int64_t rangeEnd;
 } ccTotals;
 typedef struct {
     ccSource *source;
@@ -35,14 +37,16 @@ const char *ccChromosomeName(ccSource *source, int index);
 int64_t ccChromosomeLength(ccSource *source, int index);
 int ccCount(ccSource *source, const char *chromosome, int64_t chromosomeLength,
             int64_t start, int64_t end, int64_t binSize, const ccOptions *options,
-            double *values, double *mass, size_t count, const char **error);
+            double *values, double *mass, size_t count,
+            int64_t *rangeStart, int64_t *rangeEnd, const char **error);
 int ccRegionTotals(ccSource *source, const char *chromosome, int64_t chromosomeLength,
                    int64_t start, int64_t end, const ccOptions *options,
                    ccTotals *totals, const char **error);
 int ccFragmentsBatch(ccFragmentTarget *targets, size_t targetCount,
                      const char *chromosome, int64_t chromosomeLength,
                      int64_t start, int64_t end, int64_t binSize, size_t count,
-                     double *values, double *mass, ccTotals *totals, const char **error);
+                     double *values, double *mass, ccTotals *totals,
+                     int64_t *rangeStarts, int64_t *rangeEnds, const char **error);
 int ccRegionEndpointTotal(ccSource *source, const char *chromosome,
                           int64_t chromosomeLength, const int64_t *regions,
                           size_t regionCount, const ccOptions *options,
