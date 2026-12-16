@@ -572,6 +572,8 @@ ctypedef fused real_t:
     cnp.float32_t
     cnp.float64_t
 
+include "null.pxi"
+
 cdef inline double _logSum(double x, double p) noexcept nogil:
     cdef double high, low, total, removed, residual
     if x > 0:

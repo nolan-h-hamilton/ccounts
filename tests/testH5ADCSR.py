@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import anndata
 import numpy as np
 import pandas as pd
@@ -74,3 +76,27 @@ def testCSRCountsAcrossSlabs(tmp_path, dtype, first, expected):
     with cc.openSources([source], cc.GridSpec({"chr1": 50}), dtype="float64") as reader:
         assert reader.readRegion("chr1", 0, 50).values.item() == expected
         assert reader.libraryTotals(chromosomes=["chr1"]).records["group"]["eventMass"] == expected
+
+
+def testCSRNullRuns(tmp_path, countSources):
+    path = tmp_path / "counts.h5ad"
+    countsMat = sparse.csr_matrix([[2**53, 1, -1, 3], [1, 1, 0, 0], [1, 0, 0, 2]])
+    startVec = np.arange(0, 100, 25)
+    var = pd.DataFrame(
+        {"chrom": "chr1", "start": startVec, "end": startVec + 25}, index=list("abcd")
+    )
+    anndata.AnnData(countsMat, var=var).write_h5ad(path)
+    cells = cc.SourceSpec(path, "H5AD", "cells")
+    events = cc.SourceSpec(countSources["events"], "FRAGMENTS", "events")
+    grid = cc.GridSpec({"chr1": 100}, 25)
+    with cc.openSources([cells, events], grid, dtype="float64") as reader:
+        selected = ("events", "cells")
+        handle = reader._handles["cells"]
+        kwargs = dict(options=cc.NullOptions(drawCount=1), sampleIDs=selected)
+        with patch.object(handle, "_csrSlabs", wraps=handle._csrSlabs) as slabs:
+            stream = reader.iterNull(excludeRanges={"chr1": [(50, 75)]}, **kwargs)
+            draws = list(stream)
+            assert slabs.call_count == 1
+        for draw, bounds in zip(draws, [(0, 50), (75, 100)], strict=True):
+            block = reader.readRegion("chr1", *bounds, sampleIDs=selected)
+            np.testing.assert_array_equal(np.sort(draw.values), np.sort(block.values))
