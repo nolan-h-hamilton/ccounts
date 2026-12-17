@@ -354,7 +354,7 @@ class _H5ADSource:
         values = block.data if sparse.issparse(block) else np.asarray(block)
         return checkCountValues(values)
 
-    def count(self, chromosome, startBP, endBP):
+    def count(self, chromosome, startBP, endBP, eligibleVec=None):
         count = (endBP - startBP + self.grid.binSizeBP - 1) // self.grid.binSizeBP
         result = np.zeros(count, dtype=np.float64)
 
@@ -364,7 +364,9 @@ class _H5ADSource:
             left, right = self._columns(chromosome, startBP, endBP)
             correction = None
             for slab in self._csrSlabs():
-                correction = _aggregateH5ADCSR(*slab, left, right, result, correction, True)
+                correction = _aggregateH5ADCSR(
+                    *slab, left, right, result, correction, True, eligibleVec
+                )
             if correction is not None:
                 result += correction
             return result
@@ -1059,7 +1061,7 @@ class Reader:
 
     def _countRows(
         self, samples, batches, region, binSizeBP,
-        *, returnRawNoiseMass=False, countOptions=None,
+        *, returnRawNoiseMass=False, countOptions=None, csrRows=None,
     ):
         chromosome, start, end = region
         isFullChrom = (
@@ -1069,6 +1071,9 @@ class Reader:
         )
         pending = {}
         for sampleID in samples:
+            if csrRows is not None and sampleID in csrRows:
+                yield csrRows[sampleID], None
+                continue
             batch = batches.get(sampleID)
             if batch is not None:
                 if sampleID not in pending:
@@ -1138,7 +1143,21 @@ class Reader:
         if type(returnRawNoiseMass) is not bool:
             raise InputError()
         selected = selectedSamples(sampleIDs, self.sampleIDs)
+        return self._readRegion(
+            chromosome, start, end, selected, returnRawNoiseMass, out
+        )
 
+    def _readRegion(
+        self,
+        chromosome,
+        start,
+        end,
+        selected,
+        returnRawNoiseMass=False,
+        out=None,
+        *,
+        csrRows=None,
+    ):
         count = (end - start + self.grid.binSizeBP - 1) // self.grid.binSizeBP
         shape = (len(selected), count)
         if out is None:
@@ -1152,7 +1171,7 @@ class Reader:
 
         rows = self._countRows(
             selected, self._fragmentBatches(selected), (chromosome, start, end),
-            self.grid.binSizeBP, returnRawNoiseMass=returnRawNoiseMass,
+            self.grid.binSizeBP, returnRawNoiseMass=returnRawNoiseMass, csrRows=csrRows,
         )
         for row, (sampleID, (raw, rawNoise)) in enumerate(zip(selected, rows)):
             info = self._info[sampleID]
@@ -1214,6 +1233,128 @@ class Reader:
                     sampleIDs=sampleIDs,
                     returnRawNoiseMass=returnRawNoiseMass,
                 )
+
+    def _readNullBatch(self, batch, selected, csr):
+        if len(batch) == 1:
+            chrom, start, end, statistic, streamIndex = batch[0]
+            block = self.readRegion(chrom, start, end, sampleIDs=selected)
+            yield block, statistic, streamIndex
+            return
+
+        chrom, origin = batch[0][:2]
+        stop = batch[-1][2]
+        size = self.grid.binSizeBP
+        eligibleVec = np.zeros((stop - origin) // size, dtype=np.uint8)
+        for _, start, end, _, _ in batch:
+            eligibleVec[(start - origin) // size : (end - origin) // size] = 1
+        with self._lock:
+            self._checkOpen()
+            counts = {
+                name: self._handles[name].count(chrom, origin, stop, eligibleVec)
+                for name in csr
+            }
+        for _, start, end, statistic, streamIndex in batch:
+            bins = slice((start - origin) // size, (end - origin) // size)
+            rows = {name: counts[name][bins] for name in csr}
+            with self._lock:
+                self._checkOpen()
+                block = self._readRegion(chrom, start, end, selected, csrRows=rows)
+            yield block, statistic, streamIndex
+
+    def _nullBlocks(
+        self,
+        regions,
+        options,
+        sampleIDs,
+        rowGroups,
+        donorBins,
+        excludeRanges,
+        statistic=None,
+    ):
+        from .null import NullOptions, _draws, _nullBatches, _stream
+
+        self._checkOpen()
+        options = NullOptions() if options is None else options
+        if not isinstance(options, NullOptions):
+            raise InputError(kind="option", context="options")
+        selected = selectedSamples(sampleIDs, self.sampleIDs)
+        if regions is None:
+            regions = (
+                (name, 0, length) for name, length in self.grid.chromosomeSizes.items()
+            )
+        csr = [
+            name
+            for name in selected
+            if self._info[name]["sourceKind"] == "H5AD"
+            and self._handles[name].file.indptr is not None
+        ]
+        seen = False
+        for batch in _nullBatches(
+            self.grid, regions, excludeRanges, options, statistic, len(csr)
+        ):
+            for block, local, streamIndex in self._readNullBatch(batch, selected, csr):
+                stream = _stream(options.randomSeed, streamIndex)
+                spans = ((0, block.values.shape[1]),)
+                donors = donorBins(block) if callable(donorBins) else donorBins
+                draws = _draws(
+                    block.values, spans, options, rowGroups, donors, (stream,)
+                )
+                seen = True
+                yield block, spans, draws, options.drawCount, local
+        if not seen:
+            raise EstimateError(kind="insufficient")
+
+    def iterNull(
+        self,
+        regions=None,
+        *,
+        options=None,
+        sampleIDs=None,
+        rowGroups=None,
+        donorBins=None,
+        excludeRanges=None,
+    ):
+        for block, _, draws, _, _ in self._nullBlocks(
+            regions, options, sampleIDs, rowGroups, donorBins, excludeRanges
+        ):
+            for draw in draws:
+                yield replace(block, values=draw)
+
+    def estimateNull(
+        self,
+        statistic,
+        *,
+        regions=None,
+        options=None,
+        sampleIDs=None,
+        rowGroups=None,
+        donorBins=None,
+        excludeRanges=None,
+        combine=None,
+    ):
+        from .null import EmpiricalNull, _scores
+
+        if combine is not None and not callable(combine):
+            raise InputError(kind="option", context="combine")
+        locations, results = [], []
+        for block, spans, draws, count, local in self._nullBlocks(
+            regions, options, sampleIDs, rowGroups, donorBins, excludeRanges, statistic
+        ):
+            locations.append((block.chromosome, block.startBP, block.endBP))
+            scores = _scores(draws, local, count, spans)
+            if not results:
+                scoreDType = scores.dtype
+            elif scores.shape != results[0].shape or scores.dtype != scoreDType:
+                raise InputError(kind="array", context="statistic")
+            if combine is None or not results:
+                results.append(scores)
+            else:
+                # Reduce corresponding replicates across regions, e.g. np.maximum.
+                results[0] = np.asarray(combine(results[0], scores))
+                if results[0].shape != scores.shape:
+                    raise InputError(kind="array", context="combine")
+        scores = results[0] if len(results) == 1 else np.stack(results, axis=1)
+        return EmpiricalNull(scores, tuple(locations), block.sampleIDs)
 
     @_locked
     def commonFeatureTerritory(self, *, chromosomes, sampleIDs=None):

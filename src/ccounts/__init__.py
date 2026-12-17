@@ -25,6 +25,7 @@ from .counting import (
 )
 from .normalization import LibraryTotals, Normalization, estimateSizeFactors
 from .transforms import logTransform
+from .null import NullOptions, EmpiricalNull, iterNull, estimateNull
 from .exceptions import (
     InputError,
     SelectionError,
@@ -46,7 +47,7 @@ from .genomes import (
     assemblyBlacklistRanges,
 )
 
-__version__ = "0.7.1b0"
+__version__ = "0.7.3b0"
 
 __all__ = [
     "InputError",
@@ -85,6 +86,10 @@ __all__ = [
     "prepareIndex",
     "selectionGroups",
     "logTransform",
+    "NullOptions",
+    "EmpiricalNull",
+    "iterNull",
+    "estimateNull",
     "standardChromosomes",
     "assemblyChromosomeSizes",
     "assemblyBlacklistRanges",

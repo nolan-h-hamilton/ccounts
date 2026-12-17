@@ -37,7 +37,7 @@ def _aggregateH5ADCSR(const csrIndex_t[::1] columns not None,
                       const int64_t[::1] stops not None,
                       int64_t offset, int64_t left, int64_t right,
                       double[::1] result not None, double[::1] correction,
-                      bint countColumns):
+                      bint countColumns, const uint8_t[::1] eligibleVec=None):
     cdef Py_ssize_t row, index, start, stop, size = values.shape[0]
     cdef int64_t column
     cdef csrValue_t value
@@ -48,6 +48,7 @@ def _aggregateH5ADCSR(const csrIndex_t[::1] columns not None,
     if (columns.shape[0] != size or starts.shape[0] != stops.shape[0]
             or offset < 0 or left < 0 or right <= left
             or result.shape[0] != (right - left if countColumns else 1)
+            or (eligibleVec is not None and eligibleVec.shape[0] != right - left)
             or (correction is not None and correction.shape[0] != result.shape[0])):
         raise InputError(kind="array")
 
@@ -62,6 +63,8 @@ def _aggregateH5ADCSR(const csrIndex_t[::1] columns not None,
             for index in range(start, stop):
                 column = columns[index]
                 if column < left or column >= right:
+                    continue
+                if eligibleVec is not None and not eligibleVec[column - left]:
                     continue
                 value = values[index]
                 if not _validCSRValue(value):
