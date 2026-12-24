@@ -1270,13 +1270,23 @@ class Reader:
         donorBins,
         excludeRanges,
         statistic=None,
+        strata=None,
     ):
-        from .null import NullOptions, _draws, _nullBatches, _stream
+        from .null import (
+            BlockStrata,
+            CovariateStrata,
+            NullOptions,
+            _draws,
+            _nullBatches,
+            _stream,
+        )
 
         self._checkOpen()
         options = NullOptions() if options is None else options
         if not isinstance(options, NullOptions):
             raise InputError(kind="option", context="options")
+        if strata is not None and options.method != "blockBootstrap":
+            raise InputError(kind="option", context="strata")
         selected = selectedSamples(sampleIDs, self.sampleIDs)
         if regions is None:
             regions = (
@@ -1296,8 +1306,27 @@ class Reader:
                 stream = _stream(options.randomSeed, streamIndex)
                 spans = ((0, block.values.shape[1]),)
                 donors = donorBins(block) if callable(donorBins) else donorBins
+                # resolve block strata for the current region before drawing
+                regionStrata = (
+                    strata(block)
+                    if callable(strata)
+                    and not isinstance(strata, (BlockStrata, CovariateStrata))
+                    else strata
+                )
+                regionMeta = (
+                    block.chromosome,
+                    int(block.startBP),
+                    block.grid.binSizeBP,
+                )
                 draws = _draws(
-                    block.values, spans, options, rowGroups, donors, (stream,)
+                    block.values,
+                    spans,
+                    options,
+                    rowGroups,
+                    donors,
+                    (stream,),
+                    regionStrata,
+                    regionMeta,
                 )
                 seen = True
                 yield block, spans, draws, options.drawCount, local
@@ -1312,10 +1341,17 @@ class Reader:
         sampleIDs=None,
         rowGroups=None,
         donorBins=None,
+        strata=None,
         excludeRanges=None,
     ):
         for block, _, draws, _, _ in self._nullBlocks(
-            regions, options, sampleIDs, rowGroups, donorBins, excludeRanges
+            regions,
+            options,
+            sampleIDs,
+            rowGroups,
+            donorBins,
+            excludeRanges,
+            strata=strata,
         ):
             for draw in draws:
                 yield replace(block, values=draw)
@@ -1329,6 +1365,7 @@ class Reader:
         sampleIDs=None,
         rowGroups=None,
         donorBins=None,
+        strata=None,
         excludeRanges=None,
         combine=None,
     ):
@@ -1338,7 +1375,14 @@ class Reader:
             raise InputError(kind="option", context="combine")
         locations, results = [], []
         for block, spans, draws, count, local in self._nullBlocks(
-            regions, options, sampleIDs, rowGroups, donorBins, excludeRanges, statistic
+            regions,
+            options,
+            sampleIDs,
+            rowGroups,
+            donorBins,
+            excludeRanges,
+            statistic,
+            strata,
         ):
             locations.append((block.chromosome, block.startBP, block.endBP))
             scores = _scores(draws, local, count, spans)

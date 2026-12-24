@@ -20,6 +20,7 @@ from ._checks cimport _checkLogValues
 from libc.stdint cimport int64_t, uint64_t, uint8_t, uint16_t, uint32_t
 from libc.math cimport log, log1p, fabs, fmax
 from libc.stdlib cimport calloc, free
+from libc.string cimport memcpy, strcmp
 
 cdef extern from "native/countsBackend.h":
     ctypedef struct ccSource:
@@ -78,11 +79,55 @@ cdef extern from "native/countsBackend.h":
                                  double *, uint64_t *, const char **) nogil
     int ccBuildIndex(const char *, int, const char *, int, const char **) nogil
 
+cdef extern from "native/fastaIndex.h":
+    ctypedef struct ccFasta:
+        pass
+    int ccFastaOpen(const char *path, ccFasta **out, const char **error) noexcept nogil
+    void ccFastaClose(ccFasta *handle) noexcept nogil
+    int ccFastaSeqCount(const ccFasta *handle) noexcept nogil
+    const char *ccFastaSeqName(const ccFasta *handle, int index) noexcept nogil
+    int64_t ccFastaSeqLength(const ccFasta *handle, int index) noexcept nogil
+    int ccFastaLoadBitplanes(ccFasta *handle, const char *chromosome,
+                             int64_t expectedLength, uint64_t *validWords,
+                             uint64_t *highWords, uint64_t *lowWords,
+                             uint32_t *blockCounts, const char **error) noexcept nogil
+
+cdef extern from "native/covariateIO.h":
+    ctypedef struct ccIntervalData:
+        int64_t *starts
+        int64_t *ends
+        double *values
+        size_t count
+        int64_t *invalidStarts
+        int64_t *invalidEnds
+        size_t invalidCount
+    ctypedef struct ccParseSpec:
+        int chromCol
+        int startCol
+        int endCol
+        int valueCol
+        char delimiter
+        char commentChar
+        int skipLines
+        int oneBased
+        int strict
+        int isMask
+    int ccReadIntervalsForChrom(const char *path, const char *indexPath,
+                                const char *chromosome, int64_t chromLength,
+                                const ccParseSpec *spec, ccIntervalData *out,
+                                const char **error) noexcept nogil
+    int ccReadAllIntervals(const char *path, const char *const *chromNames,
+                           const int64_t *chromLengths, size_t chromCount,
+                           const ccParseSpec *spec, ccIntervalData *outs,
+                           const char **error) noexcept nogil
+    void ccIntervalDataDestroy(ccIntervalData *data) noexcept nogil
+
 # numeric codes passed to countsBackend
 cdef enum:
     sourceBAM = 0
     sourceFragments = 1
     sourceBedGraph = 2
+    sourceFasta = 3
 
     modeCoverage = 0
     modeConservedFractionalOverlap = 1
@@ -115,6 +160,7 @@ cdef int _kind(str kind) except -1:
     if kind == "BAM": return sourceBAM
     if kind == "FRAGMENTS": return sourceFragments
     if kind == "BEDGRAPH": return sourceBedGraph
+    if kind == "FASTA": return sourceFasta
     raise SourceError()
 
 cdef ccOptions _options(object options) except *:
@@ -233,6 +279,7 @@ cdef class NativeSource:
         cdef const char *error = NULL
         cdef const char *name
         cdef int64_t length
+        if kind == sourceFasta: raise SourceError()
         if threadCount < 1: raise InputError(kind="integer", context="threads")
         self.path = str(path)
         self._barcodeAllowListFile = str(barcodeAllowListFile)
@@ -561,12 +608,251 @@ def indexSource(path, sourceKind, *, targetPath=None, threads=1):
         raise InputError(kind="option", context="targetPath")
     if kind == sourceBedGraph and Path(targetPath).exists():
         raise OutputExistsError()
+    if kind != sourceBedGraph and targetPath is not None:
+        raise InputError(kind="option", context="targetPath")
     targetBytes = b"" if targetPath is None else str(targetPath).encode("utf-8")
     targetPointer = targetBytes
     with nogil:
         status = ccBuildIndex(pathPointer, kind, targetPointer, threadCount, &error)
     _raise(status, error)
     return str(path) if kind != sourceBedGraph else str(targetPath)
+
+
+cdef class _FastaSource:
+    """Read sequence lengths and chromosome bitplanes from an indexed FASTA file."""
+    cdef ccFasta *_handle
+    cdef public str path
+    cdef public dict chromosomeSizes
+
+    def __cinit__(self):
+        self._handle = NULL
+
+    def __init__(self, path):
+        cdef bytes pathBytes = str(path).encode("utf-8")
+        cdef const char *pathPtr = pathBytes
+        cdef const char *error = NULL
+        cdef int status, i, count
+        cdef const char *name
+        cdef int64_t length
+
+        self.path = str(path)
+        self.chromosomeSizes = {}
+        with nogil:
+            status = ccFastaOpen(pathPtr, &self._handle, &error)
+        if status != 0:
+            if error != NULL and strcmp(error, "Source index required") == 0:
+                raise SourceError(kind="index", context=str(path))
+            _raise(status, error)
+
+        count = ccFastaSeqCount(self._handle)
+        for i in range(count):
+            name = ccFastaSeqName(self._handle, i)
+            length = ccFastaSeqLength(self._handle, i)
+            self.chromosomeSizes[(<bytes>name).decode("utf-8")] = int(length)
+
+    def close(self):
+        if self._handle != NULL:
+            with nogil:
+                ccFastaClose(self._handle)
+            self._handle = NULL
+
+    def __dealloc__(self):
+        if self._handle != NULL:
+            ccFastaClose(self._handle)
+            self._handle = NULL
+
+    def loadBitplanes(self, str chromosome, int64_t expectedLength):
+        cdef bytes chromBytes
+        cdef const char *chromPtr
+        cdef const char *error = NULL
+        cdef int status
+        cdef Py_ssize_t wordCount, blockCount
+        cdef cnp.ndarray validWords, highWords, lowWords, blockCounts
+        cdef uint64_t *validPtr = NULL
+        cdef uint64_t *highPtr = NULL
+        cdef uint64_t *lowPtr = NULL
+        cdef uint32_t *blockPtr
+
+        if self._handle == NULL:
+            raise SourceError(kind="closed")
+        if expectedLength < 0:
+            raise InputError(kind="integer", context="expectedLength")
+        chromBytes = chromosome.encode("utf-8")
+        chromPtr = chromBytes
+
+        wordCount = (expectedLength + 63) // 64
+        blockCount = expectedLength // 256 + 1
+        # allocate contiguous bitplane and checkpoint arrays owned by NumPy
+        validWords = np.empty(wordCount, dtype=np.uint64)
+        highWords = np.empty(wordCount, dtype=np.uint64)
+        lowWords = np.empty(wordCount, dtype=np.uint64)
+        blockCounts = np.empty(4 * blockCount, dtype=np.uint32)
+        if wordCount > 0:
+            validPtr = <uint64_t *>cnp.PyArray_DATA(validWords)
+            highPtr = <uint64_t *>cnp.PyArray_DATA(highWords)
+            lowPtr = <uint64_t *>cnp.PyArray_DATA(lowWords)
+        blockPtr = <uint32_t *>cnp.PyArray_DATA(blockCounts)
+
+        with nogil:
+            status = ccFastaLoadBitplanes(
+                self._handle, chromPtr, expectedLength,
+                validPtr, highPtr, lowPtr, blockPtr, &error
+            )
+        if status != 0:
+            if error != NULL and strcmp(error, "Unknown source or chromosome") == 0:
+                raise SourceError(kind="missing", context=chromosome)
+            _raise(status, error)
+        return validWords, highWords, lowWords, blockCounts
+
+
+cdef ccParseSpec _makeParseSpec(
+    int chromCol, int startCol, int endCol, int valueCol,
+    object delimiter, object commentChar, int skipLines,
+    bint oneBased, bint strict, bint isMask,
+) except *:
+    cdef ccParseSpec spec
+    cdef int delimCode = 0, commentCode = 0
+    if delimiter is not None:
+        if not isinstance(delimiter, str) or len(delimiter) != 1 or ord(delimiter) > 127:
+            raise InputError(kind="option", context="delimiter")
+        delimCode = ord(delimiter)
+    if commentChar is not None and commentChar != "":
+        if not isinstance(commentChar, str) or len(commentChar) != 1 or ord(commentChar) > 127:
+            raise InputError(kind="option", context="commentChar")
+        commentCode = ord(commentChar)
+    if skipLines < 0:
+        raise InputError(kind="integer", context="skipLines")
+    spec.chromCol = chromCol
+    spec.startCol = startCol
+    spec.endCol = endCol
+    spec.valueCol = valueCol
+    spec.delimiter = <char>delimCode
+    spec.commentChar = <char>commentCode
+    spec.skipLines = skipLines
+    spec.oneBased = 1 if oneBased else 0
+    spec.strict = 1 if strict else 0
+    spec.isMask = 1 if isMask else 0
+    return spec
+
+
+cdef tuple _copyIntervalData(const ccIntervalData *data, bint isMask):
+    cdef cnp.ndarray starts, ends, invalidStarts, invalidEnds
+    cdef cnp.ndarray valuesArray
+    cdef object values = None
+    # copy native interval buffers into NumPy arrays before freeing
+    starts = np.empty(data.count, dtype=np.int64)
+    ends = np.empty(data.count, dtype=np.int64)
+    if data.count > 0:
+        memcpy(cnp.PyArray_DATA(starts), data.starts, data.count * sizeof(int64_t))
+        memcpy(cnp.PyArray_DATA(ends), data.ends, data.count * sizeof(int64_t))
+    if not isMask:
+        valuesArray = np.empty(data.count, dtype=np.float64)
+        if data.count > 0:
+            memcpy(cnp.PyArray_DATA(valuesArray), data.values, data.count * sizeof(double))
+        values = valuesArray
+    invalidStarts = np.empty(data.invalidCount, dtype=np.int64)
+    invalidEnds = np.empty(data.invalidCount, dtype=np.int64)
+    if data.invalidCount > 0:
+        memcpy(cnp.PyArray_DATA(invalidStarts), data.invalidStarts, data.invalidCount * sizeof(int64_t))
+        memcpy(cnp.PyArray_DATA(invalidEnds), data.invalidEnds, data.invalidCount * sizeof(int64_t))
+    return starts, ends, values, invalidStarts, invalidEnds
+
+
+def _readTrackIntervals(
+    path, indexPath, chromosome, int64_t chromLength,
+    int chromCol, int startCol, int endCol, int valueCol,
+    delimiter, commentChar, int skipLines,
+    bint oneBased, bint strict, bint isMask,
+):
+    """Load sorted track intervals and invalid spans using htslib."""
+    cdef bytes pathBytes = str(path).encode("utf-8")
+    cdef bytes indexBytes
+    cdef bytes chromBytes = str(chromosome).encode("utf-8")
+    cdef const char *pathPtr = pathBytes
+    cdef const char *indexPtr = NULL
+    cdef const char *chromPtr = chromBytes
+    cdef const char *error = NULL
+    cdef ccParseSpec spec = _makeParseSpec(
+        chromCol, startCol, endCol, valueCol,
+        delimiter, commentChar, skipLines, oneBased, strict, isMask,
+    )
+    cdef ccIntervalData data
+    cdef int status
+
+    if indexPath is not None:
+        indexBytes = str(indexPath).encode("utf-8")
+        indexPtr = indexBytes
+    data.starts = NULL
+    data.ends = NULL
+    data.values = NULL
+    data.count = 0
+    data.invalidStarts = NULL
+    data.invalidEnds = NULL
+    data.invalidCount = 0
+
+    try:
+        with nogil:
+            status = ccReadIntervalsForChrom(
+                pathPtr, indexPtr, chromPtr, chromLength, &spec, &data, &error
+            )
+        _raise(status, error)
+        return _copyIntervalData(&data, isMask)
+    finally:
+        # release native interval arrays on both success and error paths
+        ccIntervalDataDestroy(&data)
+
+
+def _readAllTrackIntervals(
+    path, chromSizes,
+    int chromCol, int startCol, int endCol, int valueCol,
+    delimiter, commentChar, int skipLines,
+    bint oneBased, bint strict, bint isMask,
+):
+    """Load sorted track intervals and invalid spans using htslib."""
+    cdef bytes pathBytes = str(path).encode("utf-8")
+    cdef const char *pathPtr = pathBytes
+    cdef const char *error = NULL
+    cdef ccParseSpec spec = _makeParseSpec(
+        chromCol, startCol, endCol, valueCol,
+        delimiter, commentChar, skipLines, oneBased, strict, isMask,
+    )
+    cdef list items = list(chromSizes.items())
+    cdef Py_ssize_t i, n = len(items)
+    cdef list chromNames = [item[0] for item in items]
+    cdef list encodedNames = [str(name).encode("utf-8") for name in chromNames]
+    cdef const char **namePtrs = NULL
+    cdef int64_t *lengths = NULL
+    cdef ccIntervalData *outs = NULL
+    cdef int status
+
+    if n == 0:
+        return {}
+
+    try:
+        namePtrs = <const char **>calloc(n, sizeof(const char *))
+        lengths = <int64_t *>calloc(n, sizeof(int64_t))
+        outs = <ccIntervalData *>calloc(n, sizeof(ccIntervalData))
+        if namePtrs == NULL or lengths == NULL or outs == NULL:
+            raise AllocationError()
+        for i in range(n):
+            namePtrs[i] = <const char *><bytes>encodedNames[i]
+            lengths[i] = <int64_t>items[i][1]
+        with nogil:
+            status = ccReadAllIntervals(
+                pathPtr, namePtrs, lengths, <size_t>n, &spec, outs, &error
+            )
+        _raise(status, error)
+        result = {}
+        for i in range(n):
+            result[chromNames[i]] = _copyIntervalData(&outs[i], isMask)
+        return result
+    finally:
+        if outs != NULL:
+            for i in range(n):
+                ccIntervalDataDestroy(&outs[i])
+            free(outs)
+        free(lengths)
+        free(namePtrs)
 
 ctypedef fused real_t:
     cnp.float32_t

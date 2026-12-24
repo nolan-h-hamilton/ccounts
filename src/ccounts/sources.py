@@ -46,7 +46,7 @@ def readChromSizes(path):
 
 @dataclass(frozen=True)
 class GridSpec:
-    """Chromosome lengths and a bin grid anchored at each chromosome's start.
+    """Chromosome lengths and a bin grid aligned at each chromosome's start.
 
     Attributes
     ----------
@@ -567,7 +567,7 @@ def prepareIndex(path, sourceKind, *, targetPath=None, threads=1):
     from . import _native
 
     checkedInteger(threads, "threads", 1, 65535)
-    if sourceKind not in ("BAM", "FRAGMENTS", "BEDGRAPH"):
+    if sourceKind not in ("BAM", "FRAGMENTS", "BEDGRAPH", "FASTA"):
         raise SourceError()
     if sourceKind == "BEDGRAPH" and targetPath is None:
         raise InputError()

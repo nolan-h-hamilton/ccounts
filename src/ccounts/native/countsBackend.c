@@ -6,6 +6,7 @@
 #include <htslib/sam.h>
 #include <htslib/tbx.h>
 #include <htslib/bgzf.h>
+#include <htslib/faidx.h>
 #include <htslib/kstring.h>
 
 #include <ctype.h>
@@ -2127,6 +2128,14 @@ int ccBuildIndex(const char *path, int kind, const char *targetPath,
 
     if (kind == 1) {
         if (tbx_index_build3(path, NULL, 0, threads, &tbx_conf_bed) != 0)
+            return ccFail(error, ccIndexBuildFailed);
+
+        return 0;
+    }
+
+    if (kind == 3) {
+        // build FASTA index files via fai_build
+        if (fai_build(path) != 0)
             return ccFail(error, ccIndexBuildFailed);
 
         return 0;

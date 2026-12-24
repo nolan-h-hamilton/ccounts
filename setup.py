@@ -81,21 +81,29 @@ extension = Extension(
         "src/ccounts/_native.pyx",
         "src/ccounts/native/countsBackend.c",
         "src/ccounts/native/fenwickMedian.c",
+        "src/ccounts/native/sequenceIndex.c",
+        "src/ccounts/native/fastaIndex.c",
+        "src/ccounts/native/covariateIO.c",
     ],
     include_dirs=[numpy.get_include(), "src/ccounts"],
     libraries=["z"] + (["m", "pthread"] if sys.platform.startswith("linux") else []),
     extra_objects=[],
     extra_compile_args=["-O3", "-fno-trapping-math", "-fno-math-errno"],
 )
-mappabilityExtension = Extension(
-    "ccounts._mappability",
-    sources=["src/ccounts/_mappability.pyx"],
-    include_dirs=[numpy.get_include()],
+covariatesExtension = Extension(
+    "ccounts._covariates",
+    sources=[
+        "src/ccounts/_covariates.pyx",
+        "src/ccounts/native/sequenceIndex.c",
+        "src/ccounts/native/twoBit.c",
+    ],
+    include_dirs=[numpy.get_include(), "src/ccounts"],
+    libraries=["m"] if sys.platform.startswith("linux") else [],
     extra_compile_args=["-O3", "-fno-trapping-math", "-fno-math-errno"],
 )
 setup(
     ext_modules=cythonize(
-        [extension, mappabilityExtension], build_dir="build/cython", language_level="3"
+        [extension, covariatesExtension], build_dir="build/cython", language_level="3"
     ),
     cmdclass={"build_ext": BuildNative},
 )

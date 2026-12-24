@@ -923,7 +923,7 @@ def testInvalidCountsOptionsAndRegions():
         (0, cc.InputError),
         (-1, cc.InputError),
         (True, cc.InputError),
-        (1.5, TypeError),
+        (1.5, cc.InputError),
     ):
         for field in ("backgroundWindowBP", "scaleEndBP"):
             with pytest.raises(error):

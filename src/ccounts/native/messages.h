@@ -25,5 +25,8 @@ static const char ccNoEstimate[] = "Read length estimate unavailable";
 static const char ccClosedSource[] = "Source handle is not initialized";
 static const char ccMissingSource[] = "Unknown source or chromosome";
 static const char ccInvalidNumerics[] = "Invalid numerical result";
+static const char ccInvalidTwoBit[] = "Invalid 2bit input";
+static const char ccInvalidFasta[] = "Invalid FASTA input";
+static const char ccInvalidIntervalOverlap[] = "Overlapping intervals in strict track";
 
 #endif

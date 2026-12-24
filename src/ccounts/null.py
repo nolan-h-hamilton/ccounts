@@ -1,5 +1,7 @@
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -25,6 +27,103 @@ class NullOptions:
             object.__setattr__(self, name, checkedInteger(getattr(self, name), name, 1))
         seed = checkedInteger(self.randomSeed, "randomSeed", 0, 2**64 - 1)
         object.__setattr__(self, "randomSeed", seed)
+
+
+@dataclass(frozen=True)
+class BlockStrata:
+    """Target-block and donor-start stratum labels for block bootstrap resampling."""
+
+    targetStrata: np.ndarray
+    donorStrata: np.ndarray
+
+    def __post_init__(self):
+        targetArr = np.asarray(self.targetStrata)
+        donorArr = np.asarray(self.donorStrata)
+        if (
+            targetArr.dtype.kind not in "iu"
+            or donorArr.dtype.kind not in "iu"
+            or targetArr.ndim not in (1, 2)
+            or targetArr.ndim != donorArr.ndim
+            or not targetArr.size
+            or not donorArr.size
+            or (targetArr.ndim == 2 and targetArr.shape[0] != donorArr.shape[0])
+        ):
+            raise InputError(kind="option", context="strata")
+        object.__setattr__(self, "targetStrata", np.asarray(targetArr, dtype=np.int64))
+        object.__setattr__(self, "donorStrata", np.asarray(donorArr, dtype=np.int64))
+
+
+@dataclass(frozen=True)
+class CovariateStrata:
+    """Configuration for covariate-stratified block bootstrap using GenomicCovariates."""
+
+    covariates: object
+    features: object
+    bins: int | Mapping = 4
+    minDonorsPerStratum: int = 1
+
+    def __post_init__(self):
+        if not callable(getattr(self.covariates, "query", None)):
+            raise InputError(kind="option", context="covariates")
+        if isinstance(self.features, Mapping):
+            if not self.features or not all(
+                isinstance(key, str) and key for key in self.features
+            ):
+                raise InputError(kind="option", context="features")
+            featureNames = tuple(self.features.keys())
+            object.__setattr__(self, "features", MappingProxyType(dict(self.features)))
+        elif isinstance(self.features, Sequence) and not isinstance(
+            self.features, (str, bytes, bytearray)
+        ):
+            if (
+                not self.features
+                or not all(isinstance(name, str) and name for name in self.features)
+                or len(set(self.features)) != len(self.features)
+            ):
+                raise InputError(kind="option", context="features")
+            featureNames = tuple(self.features)
+            object.__setattr__(self, "features", featureNames)
+        else:
+            raise InputError(kind="option", context="features")
+
+        if isinstance(self.bins, Mapping):
+            featureSet = set(featureNames)
+            normalizedBins = {}
+            for key, spec in self.bins.items():
+                if key not in featureSet:
+                    raise InputError(kind="option", context="bins")
+                if isinstance(spec, (bool, np.bool_)):
+                    raise InputError(kind="option", context="bins")
+                if isinstance(spec, (int, np.integer)):
+                    normalizedBins[key] = checkedInteger(spec, "bins", 1)
+                elif isinstance(spec, (str, bytes, bytearray)) or not isinstance(
+                    spec, (Sequence, np.ndarray)
+                ):
+                    raise InputError(kind="option", context="bins")
+                else:
+                    edgeArr = np.asarray(spec)
+                    if (
+                        edgeArr.ndim != 1
+                        or not edgeArr.size
+                        or edgeArr.dtype.kind not in "iuf"
+                    ):
+                        raise InputError(kind="option", context="bins")
+                    edgeVec = np.asarray(edgeArr, dtype=np.float64)
+                    if not np.isfinite(edgeVec).all() or (
+                        edgeVec.size > 1 and not np.all(np.diff(edgeVec) > 0)
+                    ):
+                        raise InputError(kind="option", context="bins")
+                    normalizedBins[key] = tuple(edgeVec.tolist())
+            object.__setattr__(self, "bins", MappingProxyType(normalizedBins))
+        elif isinstance(self.bins, (bool, np.bool_)) or not isinstance(
+            self.bins, (int, np.integer)
+        ):
+            raise InputError(kind="option", context="bins")
+        else:
+            object.__setattr__(self, "bins", checkedInteger(self.bins, "bins", 1))
+
+        minDonors = checkedInteger(self.minDonorsPerStratum, "minDonorsPerStratum", 1)
+        object.__setattr__(self, "minDonorsPerStratum", minDonors)
 
 
 def _directTail(x, value, alternative):
@@ -276,7 +375,189 @@ def _stream(seed, index):
     return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(index,)))
 
 
-def _draws(values, spans, options, rowGroups, donorBins, streams):
+def _groupRowStrata(targetStrataMat, donorStrataMat, groups):
+    grouped = []
+    for rows in groups:
+        rowTarget = targetStrataMat[rows[0]]
+        rowDonor = donorStrataMat[rows[0]]
+        for row in rows[1:]:
+            if not (
+                np.array_equal(targetStrataMat[row], rowTarget)
+                and np.array_equal(donorStrataMat[row], rowDonor)
+            ):
+                raise InputError(kind="option", context="strata")
+        grouped.append((rowTarget, rowDonor))
+    return tuple(grouped)
+
+
+def _resolveSegmentStrata(
+    strata, start, end, width, regionMeta, groups, groupEligibles, sharedEligible
+):
+    """Assign block strata from covariate summaries or discrete bin labels for one segment."""
+    length = end - start
+    count = (length + width - 1) // width
+    nDonors = length - width + 1
+
+    if isinstance(strata, BlockStrata):
+        if (
+            strata.targetStrata.shape[-1] != count
+            or strata.donorStrata.shape[-1] != nDonors
+        ):
+            raise InputError(kind="option", context="strata")
+        if strata.targetStrata.ndim == 1:
+            return ((strata.targetStrata, strata.donorStrata),) * len(groups)
+        return _groupRowStrata(strata.targetStrata, strata.donorStrata, groups)
+
+    if isinstance(strata, CovariateStrata):
+        chrom, originBP, binSizeBP = regionMeta
+        segOrigin = originBP + start * binSizeBP
+        donorStartsBP = segOrigin + np.arange(nDonors, dtype=np.int64) * binSizeBP
+        donorEndsBP = donorStartsBP + width * binSizeBP
+        targetIdxVec = np.arange(0, count * width, width, dtype=np.intp)
+        if length % width != 0:
+            startsBP = np.append(
+                donorStartsBP, segOrigin + (count - 1) * width * binSizeBP
+            )
+            endsBP = np.append(donorEndsBP, segOrigin + length * binSizeBP)
+            targetIdxVec[-1] = nDonors
+        else:
+            startsBP, endsBP = donorStartsBP, donorEndsBP
+
+        # evaluate block covariates over donor starts and target blocks
+        queried = strata.covariates.query(chrom, startsBP, endsBP, strata.features)
+        if not isinstance(queried, Mapping):
+            raise InputError(kind="option", context="strata")
+        featureNames = (
+            tuple(strata.features.keys())
+            if isinstance(strata.features, Mapping)
+            else strata.features
+        )
+        featureSeries = []
+        validAll = np.ones(startsBP.size, dtype=bool)
+        for name in featureNames:
+            if name not in queried:
+                raise InputError(kind="option", context="strata")
+            arr = np.asarray(queried[name])
+            if (
+                arr.ndim != 1
+                or arr.shape[0] != startsBP.size
+                or arr.dtype.kind not in "biuf"
+            ):
+                raise InputError(kind="option", context="strata")
+            isBool = arr.dtype.kind == "b"
+            valVec = np.asarray(arr, dtype=np.float64)
+            validAll &= np.isfinite(valVec)
+            featureSeries.append((name, valVec, isBool))
+
+        if not validAll[targetIdxVec].all():
+            raise EstimateError(kind="insufficient", context="strata")
+        donorValid = validAll[:nDonors]
+
+        def quantize(eligibleStarts):
+            validEligible = eligibleStarts[donorValid[eligibleStarts]]
+            if not validEligible.size:
+                raise EstimateError(kind="insufficient", context="strata")
+            donorStrata = np.zeros(nDonors, dtype=np.int64)
+            targetStrata = np.zeros(count, dtype=np.int64)
+            radix = 1
+            # combine per-feature stratum indices via mixed-radix encoding
+            for name, valVec, isBool in featureSeries:
+                spec = (
+                    strata.bins.get(name, 4)
+                    if isinstance(strata.bins, Mapping)
+                    else strata.bins
+                )
+                if isinstance(spec, int):
+                    if spec > 1:
+                        if isBool:
+                            edges = np.array([0.5], dtype=np.float64)
+                        else:
+                            probs = np.linspace(0.0, 1.0, spec + 1)[1:-1]
+                            # drop repeated quantile edges when a covariate is constant
+                            edges = np.unique(np.quantile(valVec[validEligible], probs))
+                    else:
+                        edges = np.empty(0, dtype=np.float64)
+                else:
+                    edges = np.asarray(spec, dtype=np.float64)
+                donorStrata += (
+                    np.searchsorted(edges, valVec[:nDonors], side="right") * radix
+                )
+                targetStrata += (
+                    np.searchsorted(edges, valVec[targetIdxVec], side="right") * radix
+                )
+                radix *= edges.size + 1
+            donorStrata[~donorValid] = -1
+            return targetStrata, donorStrata
+
+        if sharedEligible:
+            return (quantize(groupEligibles[0]),) * len(groups)
+        return tuple(quantize(elig) for elig in groupEligibles)
+
+    targetStarts = np.arange(count, dtype=np.intp) * width
+    targetEnds = np.minimum(targetStarts + width, length)
+    midpoints = targetStarts + (targetEnds - targetStarts) // 2
+    if strata.ndim == 1:
+        segLabels = strata[start:end]
+        changes = np.empty(length, dtype=np.intp)
+        changes[0] = 0
+        np.cumsum(segLabels[1:] != segLabels[:-1], out=changes[1:])
+        uniform = changes[width - 1 :] == changes[:nDonors]
+        donorStrata = np.where(uniform, segLabels[:nDonors], -1)
+        targetStrata = segLabels[midpoints]
+        return ((targetStrata, donorStrata),) * len(groups)
+
+    segLabelsMat = strata[:, start:end]
+    changesMat = np.empty(segLabelsMat.shape, dtype=np.intp)
+    changesMat[:, 0] = 0
+    np.cumsum(
+        segLabelsMat[:, 1:] != segLabelsMat[:, :-1], axis=1, out=changesMat[:, 1:]
+    )
+    uniformMat = changesMat[:, width - 1 :] == changesMat[:, :nDonors]
+    donorStrataMat = np.where(uniformMat, segLabelsMat[:, :nDonors], -1)
+    targetStrataMat = segLabelsMat[:, midpoints]
+    return _groupRowStrata(targetStrataMat, donorStrataMat, groups)
+
+
+def _stratumPools(targetStrata, donorStrata, eligibleStarts, minDonors):
+    """Group eligible donor starts by stratum label and check minimum pool size."""
+    if (targetStrata < 0).any():
+        raise EstimateError(kind="insufficient", context="strata")
+    donorLabels = donorStrata[eligibleStarts]
+    validMask = donorLabels >= 0
+    validStarts = eligibleStarts[validMask]
+    if not validStarts.size:
+        raise EstimateError(kind="insufficient", context="strata")
+    validLabels = donorLabels[validMask]
+
+    targetOrder = np.argsort(targetStrata, kind="stable")
+    targetSorted = targetStrata[targetOrder]
+    uniqueTargets, targetEdges = np.unique(targetSorted, return_index=True)
+    targetGroups = np.split(targetOrder, targetEdges[1:])
+
+    donorOrder = np.argsort(validLabels, kind="stable")
+    donorSorted = validLabels[donorOrder]
+    donorStartsSorted = validStarts[donorOrder]
+    lowIdxVec = np.searchsorted(donorSorted, uniqueTargets, side="left")
+    highIdxVec = np.searchsorted(donorSorted, uniqueTargets, side="right")
+
+    activePools = []
+    for tileIdxVec, low, high in zip(targetGroups, lowIdxVec, highIdxVec):
+        if high - low < minDonors:
+            raise EstimateError(kind="insufficient", context="strata")
+        activePools.append((tileIdxVec, donorStartsSorted[low:high]))
+    return tuple(activePools)
+
+
+def _draws(
+    values,
+    spans,
+    options,
+    rowGroups,
+    donorBins,
+    streams,
+    strata=None,
+    regionMeta=None,
+):
     bootstrap = options.method == "blockBootstrap"
     groups = _groups(len(values), rowGroups, bootstrap)
     if donorBins is not None:
@@ -287,7 +568,30 @@ def _draws(values, spans, options, rowGroups, donorBins, streams):
             or donorBins.shape not in (values.shape, values.shape[1:])
         ):
             raise InputError(kind="option", context="donorBins")
+    if strata is not None:
+        if not bootstrap:
+            raise InputError(kind="option", context="strata")
+        if isinstance(strata, CovariateStrata):
+            if regionMeta is None:
+                raise InputError(kind="option", context="strata")
+        elif isinstance(strata, BlockStrata):
+            if len(spans) != 1 or (
+                strata.targetStrata.ndim == 2
+                and strata.targetStrata.shape[0] != len(values)
+            ):
+                raise InputError(kind="option", context="strata")
+        else:
+            strata = np.asarray(strata)
+            if strata.dtype.kind not in "iu" or strata.shape not in (
+                values.shape,
+                values.shape[1:],
+            ):
+                raise InputError(kind="option", context="strata")
+            strata = np.asarray(strata, dtype=np.int64)
 
+    minDonors = (
+        strata.minDonorsPerStratum if isinstance(strata, CovariateStrata) else 1
+    )
     # Bickel et al. (2010), §§4.2, 5.1. Sample overlapping blocks within
     # each segment, trimming excess bins to retain the segment length.
     sources = []
@@ -300,23 +604,78 @@ def _draws(values, spans, options, rowGroups, donorBins, streams):
         width = options.blockSizeBins
         blocks = sliding_window_view(data, width, axis=1)
         count = (end - start + width - 1) // width
-        starts = blocks.shape[1]
+        nDonors = blocks.shape[1]
+        starts = nDonors
         if donorBins is not None and donorBins.ndim == 1:
             starts = _donorStarts(donorBins[start:end], width)
+        groupStarts = []
         for rows in groups:
             if donorBins is not None and donorBins.ndim == 2:
                 eligible = donorBins[rows[0], start:end].copy()
                 for row in rows[1:]:
                     eligible &= donorBins[row, start:end]
-                starts = _donorStarts(eligible, width)
-            sources.append((start, end, rows, blocks, starts, count, stream))
+                groupStarts.append(_donorStarts(eligible, width))
+            else:
+                groupStarts.append(starts)
+
+        if strata is None:
+            for rows, rowStarts in zip(groups, groupStarts):
+                sources.append(
+                    (start, end, rows, blocks, rowStarts, count, stream, None)
+                )
+            continue
+
+        sharedEligible = donorBins is None or donorBins.ndim == 1
+        groupEligibles = [
+            np.arange(nDonors, dtype=np.intp) if isinstance(s, int) else s
+            for s in groupStarts
+        ]
+        segmentStrata = _resolveSegmentStrata(
+            strata,
+            start,
+            end,
+            width,
+            regionMeta,
+            groups,
+            groupEligibles,
+            sharedEligible,
+        )
+        sharedPools = None
+        if sharedEligible and (
+            isinstance(strata, CovariateStrata)
+            or (isinstance(strata, BlockStrata) and strata.targetStrata.ndim == 1)
+            or (isinstance(strata, np.ndarray) and strata.ndim == 1)
+        ):
+            rowTarget, rowDonor = segmentStrata[0]
+            sharedPools = _stratumPools(
+                rowTarget, rowDonor, groupEligibles[0], minDonors
+            )
+        for rows, rowStarts, rowElig, (rowTarget, rowDonor) in zip(
+            groups, groupStarts, groupEligibles, segmentStrata
+        ):
+            activePools = (
+                sharedPools
+                if sharedPools is not None
+                else _stratumPools(rowTarget, rowDonor, rowElig, minDonors)
+            )
+            sources.append(
+                (start, end, rows, blocks, rowStarts, count, stream, activePools)
+            )
 
     complete = sum(end - start for start, end in spans) == values.shape[1]
     for _ in range(options.drawCount):
         out = np.empty_like(values, order="C") if complete else values.copy()
         if bootstrap:
-            for start, end, rows, blocks, starts, count, stream in sources:
-                offsets = stream.choice(starts, size=count)
+            for start, end, rows, blocks, starts, count, stream, activePools in sources:
+                if activePools is None:
+                    offsets = stream.choice(starts, size=count)
+                else:
+                    # sample offsets per active stratum and scatter into block positions
+                    offsets = np.empty(count, dtype=np.intp)
+                    for tileIdxVec, donorPoolVec in activePools:
+                        offsets[tileIdxVec] = stream.choice(
+                            donorPoolVec, size=tileIdxVec.size
+                        )
                 for row in rows:
                     out[row, start:end] = blocks[row, offsets].reshape(-1)[
                         : end - start
@@ -333,12 +692,24 @@ def _draws(values, spans, options, rowGroups, donorBins, streams):
 
 
 def _input(
-    values, options, segments, excludeRanges, rowGroups, donorBins, statistic=None
+    values,
+    options,
+    segments,
+    excludeRanges,
+    rowGroups,
+    donorBins,
+    statistic=None,
+    strata=None,
 ):
     options = NullOptions() if options is None else options
     if not isinstance(options, NullOptions):
         raise InputError(kind="option", context="options")
     block = isinstance(values, CountBlock)
+    if strata is not None:
+        if options.method != "blockBootstrap":
+            raise InputError(kind="option", context="strata")
+        if isinstance(strata, CovariateStrata) and not block:
+            raise InputError(kind="option", context="strata")
     x = values.values if block else np.asarray(values)
     if x.ndim not in (1, 2) or not x.size or x.dtype.kind not in "iuf":
         raise InputError(kind="array")
@@ -381,8 +752,15 @@ def _input(
         if not bounds:
             raise EstimateError(kind="insufficient")
         indices = range(len(bounds))
+    regionMeta = (
+        (values.chromosome, int(values.startBP), values.grid.binSizeBP)
+        if block
+        else None
+    )
     streams = [_stream(options.randomSeed, i) for i in indices]
-    draws = _draws(x, bounds, options, rowGroups, donorBins, streams)
+    draws = _draws(
+        x, bounds, options, rowGroups, donorBins, streams, strata, regionMeta
+    )
     return draws, options.drawCount, bounds, statistic
 
 
@@ -393,10 +771,13 @@ def iterNull(
     segments=None,
     rowGroups=None,
     donorBins=None,
+    strata=None,
     excludeRanges=None,
 ):
     # Segments are disjoint half-open bin ranges. Unselected positions stay fixed.
-    return _input(values, options, segments, excludeRanges, rowGroups, donorBins)[0]
+    return _input(
+        values, options, segments, excludeRanges, rowGroups, donorBins, strata=strata
+    )[0]
 
 
 @dataclass(frozen=True)
@@ -536,10 +917,11 @@ def estimateNull(
     segments=None,
     rowGroups=None,
     donorBins=None,
+    strata=None,
     excludeRanges=None,
 ):
     draws, count, spans, local = _input(
-        values, options, segments, excludeRanges, rowGroups, donorBins, statistic
+        values, options, segments, excludeRanges, rowGroups, donorBins, statistic, strata
     )
     scores = _scores(draws, local, count, spans)
     if isinstance(values, CountBlock):

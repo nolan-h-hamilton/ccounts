@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ccounts"
-version = "0.7.3b0"
+version = "0.10.0b0"
 description = "Fast counting and processing for single-cell and bulk epigenomic sequencing data"
 requires-python = ">=3.10"
 license = "MIT"
@@ -56,7 +56,7 @@ build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*-musllinux*"
 test-extras = ["test"]
 test-command = [
-    'python -I -c "import ccounts._native, ccounts._mappability, anndata, h5py, pysam, scipy"',
+    'python -I -c "import ccounts._native, ccounts._covariates, anndata, h5py, pysam, scipy"',
     'python -I -m pytest -q --import-mode=importlib {project}/tests',
 ]
 

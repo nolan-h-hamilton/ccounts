@@ -29,6 +29,18 @@ from ccounts import _native
             {"kind": "missing", "context": "chr1"},
             "Unknown source or chromosome: chr1",
         ),
+        (
+            cc.SourceError,
+            ValueError,
+            {"kind": "offline", "context": "hg38"},
+            "Download disabled in offline mode: hg38",
+        ),
+        (
+            cc.SourceError,
+            ValueError,
+            {"kind": "checksum", "context": "hg38"},
+            "Downloaded sequence failed integrity check: hg38",
+        ),
         (cc.EstimateError, ValueError, {}, "No usable estimate"),
         (cc.NumericalError, ValueError, {}, "Invalid numerical result"),
         (
