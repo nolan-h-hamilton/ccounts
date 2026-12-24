@@ -12,7 +12,6 @@ from .fragmentLength import FragmentLengthOptions
 from .mappabilityScores import Mappability
 from .lengthScale import (
     LengthScaleOptions,
-    correctMappabilityCounts,
     estimateLengthScaleCounts,
 )
 from .counting import (
@@ -64,7 +63,6 @@ __all__ = [
     "AllocationError",
     "EstimateWarning",
     "LengthScaleOptions",
-    "correctMappabilityCounts",
     "estimateLengthScaleCounts",
     "FragmentLengthOptions",
     "Mappability",
