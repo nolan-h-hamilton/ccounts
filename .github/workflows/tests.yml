@@ -61,5 +61,5 @@ jobs:
       - name: Test installed package
         working-directory: ${{ runner.temp }}
         run: |
-          python -I -c "import ccounts._native, anndata, h5py, pysam, scipy"
+          python -I -c "import ccounts._native, ccounts._covariates, anndata, h5py, pysam, scipy"
           python -I -m pytest -q --import-mode=importlib "${{ github.workspace }}/tests"

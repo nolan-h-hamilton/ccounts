@@ -32,6 +32,46 @@ cdef inline Py_ssize_t _checkIntervalBuffers(cnp.ndarray positions,
     return runCount
 
 
+cdef inline Py_ssize_t _checkTrackBuffers(
+    cnp.ndarray starts, cnp.ndarray ends, cnp.ndarray values,
+    cnp.ndarray coveredTotals, cnp.ndarray shiftSums, cnp.ndarray shiftSumSq,
+    cnp.ndarray invalidStarts, cnp.ndarray invalidEnds,
+    cnp.ndarray invalidTotals) except -1:
+    """Validate contiguous 1D buffer types and lengths for a chromosome track table."""
+    cdef cnp.ndarray array
+    cdef Py_ssize_t count, invalidCount
+    for array in (starts, ends, coveredTotals, invalidStarts, invalidEnds, invalidTotals):
+        if (
+            array is None
+            or cnp.PyArray_TYPE(array) != cnp.NPY_INT64
+            or not _isContiguousBuffer(array)
+            or array.ndim != 1
+        ):
+            raise InputError(kind="array")
+    for array in (values, shiftSums, shiftSumSq):
+        if (
+            array is None
+            or cnp.PyArray_TYPE(array) != cnp.NPY_FLOAT64
+            or not _isContiguousBuffer(array)
+            or array.ndim != 1
+        ):
+            raise InputError(kind="array")
+    count = cnp.PyArray_SIZE(ends)
+    invalidCount = cnp.PyArray_SIZE(invalidEnds)
+    # require matching sentinel length count + 1 for prefix arrays
+    if (
+        starts.size != count + 1
+        or coveredTotals.size != count + 1
+        or values.size != count
+        or shiftSums.size != count + 1
+        or shiftSumSq.size != count + 1
+        or invalidStarts.size != invalidCount + 1
+        or invalidTotals.size != invalidCount + 1
+    ):
+        raise InputError(kind="array")
+    return count
+
+
 cdef inline Py_ssize_t _checkLogValues(object values, object reference,
     double pseudocount, object out) except -1:
     cdef cnp.ndarray valuesArray, referenceArray, outArray

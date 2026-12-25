@@ -10,7 +10,7 @@ from scipy.stats import binom, norm
 
 import ccounts as cc
 from ccounts import _native
-from ccounts.lengthScale import _histogramIJ
+from ccounts.lengthScale import _histogramIJ, _musicCorrectMappabilityCounts
 
 
 def testNumericalKernels():
@@ -865,7 +865,7 @@ def testMappabilityCorrection():
                     expected[block, sample, index] = max(
                         values[block, sample, index], selected[len(selected) // 2]
                     )
-            corrected = cc.correctMappabilityCounts(
+            corrected = _musicCorrectMappabilityCounts(
                 values, eligible, 100, windowBP=windowBP
             )
             np.testing.assert_array_equal(corrected, expected)
@@ -891,9 +891,9 @@ def testMappabilityCorrection():
 
     for invalid in (donors[0], donors.astype(int)):
         with pytest.raises(cc.InputError):
-            cc.correctMappabilityCounts(counts, invalid, 100)
+            _musicCorrectMappabilityCounts(counts, invalid, 100)
     with pytest.raises(cc.CountError):
-        cc.correctMappabilityCounts(-counts, donors, 100)
+        _musicCorrectMappabilityCounts(-counts, donors, 100)
     with pytest.raises(cc.InputError):
         cc.estimateLengthScaleCounts(
             counts, 100, options=options, smoothingCounts=counts[0]
@@ -923,7 +923,7 @@ def testInvalidCountsOptionsAndRegions():
         (0, cc.InputError),
         (-1, cc.InputError),
         (True, cc.InputError),
-        (1.5, TypeError),
+        (1.5, cc.InputError),
     ):
         for field in ("backgroundWindowBP", "scaleEndBP"):
             with pytest.raises(error):

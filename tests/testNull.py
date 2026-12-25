@@ -399,3 +399,374 @@ def testInvalidRequests():
             cc.estimateNull(x, statistic, segments=[(0, 4), (4, 8)])
     with pytest.raises(cc.NumericalError):
         cc.estimateNull(np.full((2, 100), 0.1), rowCorrelation())
+
+
+def _writeMinimalTwoBit(path, chrom, sequence):
+    import struct
+
+    codeMap = {"T": 0, "C": 1, "A": 2, "G": 3}
+    nameBytes = chrom.encode("ascii")
+    offset = 16 + 1 + len(nameBytes) + 4
+    packed = bytearray((len(sequence) + 3) // 4)
+    for pos, ch in enumerate(sequence.upper()):
+        packed[pos >> 2] |= codeMap[ch] << (6 - 2 * (pos & 3))
+    header = struct.pack("<4I", 0x1A412743, 0, 1, 0)
+    index = struct.pack("B", len(nameBytes)) + nameBytes + struct.pack("<I", offset)
+    record = struct.pack("<4I", len(sequence), 0, 0, 0) + bytes(packed)
+    path.write_bytes(header + index + record)
+    return path
+
+
+def _writeMappabilityNpz(path, runLengthsByChrom):
+    arrays = {
+        chrom: np.ascontiguousarray(
+            np.asarray(runs, dtype="<u4").view(np.uint8).reshape(-1, 4).T
+        )
+        for chrom, runs in runLengthsByChrom.items()
+    }
+    np.savez(path, **arrays)
+    return path
+
+
+def testCovariateStratifiedNulls(tmp_path):
+    assembly = "sacCer3"
+    chrom = "chrI"
+    chromLen = cc.assemblyChromosomeSizes[assembly][chrom]
+    binSize = 10
+    nBins = 80
+    regionStart = 2000
+    regionEnd = regionStart + nBins * binSize
+    width = 4
+
+    # build alternating high and low GC sequence blocks over [2000, 2800)
+    gcBlocks = []
+    for blockIdx in range(nBins // width):
+        unit = "GGCC" if blockIdx % 2 == 0 else "AATT"
+        gcBlocks.append(unit * (width * binSize // 4))
+    regionSeq = "".join(gcBlocks)
+    fullSeq = "A" * regionStart + regionSeq + "A" * (chromLen - regionEnd)
+    twoBitPath = _writeMinimalTwoBit(tmp_path / "sac.2bit", chrom, fullSeq)
+
+    # build local mappability map with alternating unique runs over [2000, 2800)
+    mappabilityPath = _writeMappabilityNpz(
+        tmp_path / "sac.k50.npz",
+        {chrom: [regionStart, 200, 200, 200, chromLen - (regionStart + 600)]},
+    )
+
+    # build CNV track with two levels across [2000, 2800)
+    midBP = regionStart + (nBins // 2) * binSize
+    cnvPath = tmp_path / "cnv.bedGraph"
+    cnvPath.write_text(
+        f"{chrom}\t{regionStart}\t{midBP}\t1.0\n{chrom}\t{midBP}\t{regionEnd}\t3.0\n",
+        encoding="utf-8",
+    )
+
+    # encode bin index i as 10 + i in signal bedGraph
+    signalPath = tmp_path / "signal.bedGraph"
+    signalPath.write_text(
+        "".join(
+            f"{chrom}\t{regionStart + i * binSize}\t{regionStart + (i + 1) * binSize}\t{10 + i}\n"
+            for i in range(nBins)
+        ),
+        encoding="utf-8",
+    )
+    indexedSignal = cc.prepareIndex(
+        signalPath, "BEDGRAPH", targetPath=tmp_path / "signal.bg.gz"
+    )
+
+    grid = cc.GridSpec({chrom: chromLen}, binSizeBP=binSize)
+    options = cc.NullOptions("blockBootstrap", blockSizeBins=width, drawCount=15, randomSeed=17)
+
+    with (
+        cc.GenomicCovariates(
+            assembly,
+            chromosomeSizes={chrom: chromLen},
+            mappability=mappabilityPath,
+            sequence=twoBitPath,
+            tracks={"cnv": cnvPath},
+            allowDownload=False,
+        ) as cov,
+        cc.openSources([cc.SourceSpec(indexedSignal, "BEDGRAPH", "s")], grid) as reader,
+    ):
+        block = reader.readRegion(chrom, regionStart, regionEnd)
+        # check both quantile integer bins and explicit edge maps
+        configs = (
+            cc.CovariateStrata(cov, ["mappability", "GC", "cnv"], bins=2),
+            cc.CovariateStrata(
+                cov,
+                {
+                    "map": cc.MappabilityQuery("multiRead"),
+                    "gc": cc.SequenceQuery("GC"),
+                    "cnv": cc.TrackQuery("cnv", stat="mean"),
+                },
+                bins={"map": 2, "gc": [0.5], "cnv": [2.0]},
+            ),
+        )
+        for strataSpec in configs:
+            blockDraws = np.stack(list(cc.iterNull(block, options=options, strata=strataSpec)))
+            readerDraws = np.stack(
+                [
+                    d.values
+                    for d in reader.iterNull(
+                        regions=[(chrom, regionStart, regionEnd)],
+                        options=options,
+                        strata=strataSpec,
+                    )
+                ]
+            )
+            np.testing.assert_array_equal(blockDraws, readerDraws)
+
+            # compute reference source and target strata over [regionStart, regionEnd)
+            nDonors = nBins - width + 1
+            donorStarts = regionStart + np.arange(nDonors, dtype=np.int64) * binSize
+            donorEnds = donorStarts + width * binSize
+            queried = cov.query(chrom, donorStarts, donorEnds, strataSpec.features)
+            featureNames = (
+                tuple(strataSpec.features.keys())
+                if isinstance(strataSpec.features, dict)
+                or hasattr(strataSpec.features, "keys")
+                else strataSpec.features
+            )
+            donorLabels = np.zeros(nDonors, dtype=np.int64)
+            radix = 1
+            for name in featureNames:
+                vals = np.asarray(queried[name], dtype=np.float64)
+                spec = (
+                    strataSpec.bins.get(name, 4)
+                    if hasattr(strataSpec.bins, "get")
+                    else strataSpec.bins
+                )
+                if isinstance(spec, int):
+                    edges = np.unique(
+                        np.quantile(vals, np.linspace(0.0, 1.0, spec + 1)[1:-1])
+                    )
+                else:
+                    edges = np.asarray(spec, dtype=np.float64)
+                donorLabels += np.searchsorted(edges, vals, side="right") * radix
+                radix *= edges.size + 1
+
+            targetIdx = np.arange(0, nBins, width)
+            for draw in blockDraws:
+                chosenStarts = np.rint(draw[0, ::width] - 10).astype(np.int64)
+                np.testing.assert_array_equal(
+                    donorLabels[chosenStarts], donorLabels[targetIdx]
+                )
+
+            blockEst = cc.estimateNull(block, np.mean, options=options, strata=strataSpec)
+            readerEst = reader.estimateNull(
+                np.mean,
+                regions=[(chrom, regionStart, regionEnd)],
+                options=options,
+                strata=strataSpec,
+            )
+            np.testing.assert_allclose(blockEst.replicates, blockDraws.mean(axis=(1, 2)))
+            np.testing.assert_array_equal(blockEst.replicates, readerEst.replicates)
+
+        # check partial last target block when length is not a multiple of width
+        partialBlock = reader.readRegion(chrom, regionStart, regionEnd - 2 * binSize)
+        partialDraws = list(
+            cc.iterNull(
+                partialBlock,
+                options=options,
+                strata=cc.CovariateStrata(cov, ["GC", "cnv"], bins={"GC": [0.5], "cnv": [2.0]}),
+            )
+        )
+        assert len(partialDraws) == options.drawCount
+        assert partialDraws[0].shape == (1, nBins - 2)
+
+        # check skewed boolean mask stratification via MaskQuery(mode='any')
+        roiMask = {chrom: [(regionStart, regionStart + 2 * width * binSize)]}
+        with cc.GenomicCovariates(
+            assembly, chromosomeSizes={chrom: chromLen}, masks={"roi": roiMask}
+        ) as maskCov:
+            boolStrata = cc.CovariateStrata(
+                maskCov, {"roi": cc.MaskQuery("roi", mode="any")}, bins=4
+            )
+            boolDraws = np.stack(list(cc.iterNull(block, options=options, strata=boolStrata)))
+            nDonors = nBins - width + 1
+            donorStarts = regionStart + np.arange(nDonors, dtype=np.int64) * binSize
+            donorAny = maskCov.mask(chrom, donorStarts, donorStarts + width * binSize, "roi", mode="any")
+            targetIdx = np.arange(0, nBins, width)
+            assert bool(donorAny[targetIdx].any()) and not bool(donorAny[targetIdx].all())
+            for draw in boolDraws:
+                chosenStarts = np.rint(draw[0, ::width] - 10).astype(np.int64)
+                np.testing.assert_array_equal(donorAny[chosenStarts], donorAny[targetIdx])
+
+
+def testBlockStrataDiscreteArraysAndReaderCallable(tmp_path):
+    x = np.vstack([np.arange(24, dtype=np.float64), np.arange(24, dtype=np.float64) + 100])
+    x3 = np.vstack([x, np.arange(24, dtype=np.float64) + 200])
+    options = cc.NullOptions("blockBootstrap", blockSizeBins=4, drawCount=20, randomSeed=5)
+
+    # check BlockStrata 1D with excluded negative entries
+    targetStrata = np.array([0, 1, 0, 1, 0, 1], dtype=np.int64)
+    donorStrata = np.full(21, -1, dtype=np.int64)
+    donorStrata[[0, 2]] = 0
+    donorStrata[[12, 16]] = 1
+    bs = cc.BlockStrata(targetStrata, donorStrata)
+    draws = np.stack(list(cc.iterNull(x, options=options, strata=bs)))
+    starts = draws[:, 0, ::4].astype(np.int64)
+    assert set(starts[:, 0::2].ravel()).issubset({0, 2})
+    assert set(starts[:, 1::2].ravel()).issubset({12, 16})
+
+    # check discrete 1D integer strata array with donorBins and statistics
+    discrete1D = np.array([0] * 12 + [1] * 12, dtype=np.int64)
+    donorBins = np.ones(24, dtype=bool)
+    donorBins[0] = False
+    draws1D = np.stack(
+        list(cc.iterNull(x, options=options, donorBins=donorBins, strata=discrete1D))
+    )
+    starts1D = draws1D[:, 0, ::4].astype(np.int64)
+    assert set(starts1D[:, :3].ravel()).issubset(set(range(1, 9)))
+    assert set(starts1D[:, 3:].ravel()).issubset(set(range(12, 21)))
+    estMean = cc.estimateNull(
+        x, windowMean(0, 8), options=options, donorBins=donorBins, strata=discrete1D
+    )
+    np.testing.assert_allclose(estMean.replicates, draws1D[:, :, 0:8].mean(axis=2))
+    estCorr = cc.estimateNull(
+        x, rowCorrelation(), options=options, donorBins=donorBins, strata=discrete1D
+    )
+    np.testing.assert_allclose(estCorr.replicates, np.ones(options.drawCount))
+
+    # check discrete 2D strata array with rowGroups
+    discrete2D = np.vstack([discrete1D, np.array([1] * 12 + [0] * 12, dtype=np.int64), discrete1D])
+    draws2D = np.stack(
+        list(cc.iterNull(x3, options=options, rowGroups=("a", "b", "a"), strata=discrete2D))
+    )
+    np.testing.assert_array_equal(draws2D[:, 0], draws2D[:, 2] - 200)
+    rowBStarts = (draws2D[:, 1, ::4] - 100).astype(np.int64)
+    assert set(rowBStarts[:, :3].ravel()).issubset(set(range(0, 9)))
+    assert set(rowBStarts[:, 3:].ravel()).issubset(set(range(12, 21)))
+    with pytest.raises(cc.InputError):
+        next(cc.iterNull(x3, options=options, rowGroups=("a", "a", "b"), strata=discrete2D))
+
+    # check function strata on Reader with donorBins
+    raw = tmp_path / "r.bedGraph"
+    raw.write_text("".join(f"chr1\t{i * 10}\t{(i + 1) * 10}\t{i}\n" for i in range(24)))
+    bgPath = cc.prepareIndex(raw, "BEDGRAPH", targetPath=tmp_path / "r.bg.gz")
+    grid = cc.GridSpec({"chr1": 240}, binSizeBP=10)
+    with cc.openSources([cc.SourceSpec(bgPath, "BEDGRAPH", "s")], grid) as reader:
+        readerDraws = list(
+            reader.iterNull(
+                options=options,
+                donorBins=lambda b: np.arange(b.values.shape[1]) != 0,
+                strata=lambda b: (np.arange(b.values.shape[1]) >= 12).astype(np.int64),
+            )
+        )
+        rStarts = np.stack([d.values[0, ::4] for d in readerDraws]).astype(np.int64)
+        assert set(rStarts[:, :3].ravel()).issubset(set(range(1, 9)))
+        assert set(rStarts[:, 3:].ravel()).issubset(set(range(12, 21)))
+
+
+def testStratifiedNullEdgeCasesAndErrors(tmp_path):
+    sizes = {"chr1": 240}
+    constTrack = tmp_path / "const.bedGraph"
+    constTrack.write_text("chr1\t0\t240\t2.0\n", encoding="utf-8")
+
+    # leave [0, 40) empty so first target block has NaN mean
+    targetNanTrack = tmp_path / "target_nan.bedGraph"
+    targetNanTrack.write_text("chr1\t40\t240\t1.0\n", encoding="utf-8")
+
+    # leave [10, 50) empty so source start 1 has NaN while target blocks stay finite
+    donorNanTrack = tmp_path / "donor_nan.bedGraph"
+    donorNanTrack.write_text(
+        "chr1\t0\t10\t1.0\nchr1\t50\t120\t1.0\nchr1\t120\t240\t3.0\n",
+        encoding="utf-8",
+    )
+
+    grid = cc.GridSpec(sizes, binSizeBP=10)
+    rawBlock = cc.CountBlock(
+        values=np.arange(24, dtype=np.float64)[None, :],
+        sampleIDs=("s",),
+        grid=grid,
+        chromosome="chr1",
+        startBP=0,
+        endBP=240,
+        units=("count",),
+        countModes=("coverage",),
+    )
+    options = cc.NullOptions("blockBootstrap", blockSizeBins=4, drawCount=15, randomSeed=9)
+
+    with cc.GenomicCovariates(
+        chromosomeSizes=sizes,
+        tracks={
+            "const": constTrack,
+            "targetNan": targetNanTrack,
+            "donorNan": donorNanTrack,
+        },
+    ) as cov:
+        # drop repeated quantile edges for constant covariates
+        constDraws = list(
+            cc.iterNull(
+                rawBlock,
+                options=options,
+                strata=cc.CovariateStrata(cov, ["const"], bins=4),
+            )
+        )
+        assert len(constDraws) == options.drawCount
+
+        # exclude source starts with NaN covariate while keeping valid targets
+        donorNanDraws = np.stack(
+            list(
+                cc.iterNull(
+                    rawBlock,
+                    options=options,
+                    strata=cc.CovariateStrata(cov, ["donorNan"], bins={"donorNan": [2.0]}),
+                )
+            )
+        )
+        chosen = donorNanDraws[:, 0, ::4].astype(np.int64)
+        assert 1 not in set(chosen.ravel())
+
+        # reject target blocks with NaN covariate
+        with pytest.raises(cc.EstimateError):
+            next(
+                cc.iterNull(
+                    rawBlock,
+                    options=options,
+                    strata=cc.CovariateStrata(cov, ["targetNan"], bins=2),
+                )
+            )
+
+        # reject strata with fewer eligible blocks than minDonorsPerStratum
+        with pytest.raises(cc.EstimateError):
+            next(
+                cc.iterNull(
+                    rawBlock,
+                    options=options,
+                    strata=cc.CovariateStrata(cov, ["const"], bins=1, minDonorsPerStratum=50),
+                )
+            )
+
+        # reject CovariateStrata on plain array input
+        with pytest.raises(cc.InputError):
+            next(
+                cc.iterNull(
+                    rawBlock.values,
+                    options=options,
+                    strata=cc.CovariateStrata(cov, ["const"], bins=2),
+                )
+            )
+
+        # reject strata under circularShift
+        shiftOpts = cc.NullOptions("circularShift", blockSizeBins=4, drawCount=5)
+        for badStrata in (
+            np.zeros(24, dtype=np.int64),
+            cc.BlockStrata(np.zeros(6, dtype=np.int64), np.zeros(21, dtype=np.int64)),
+            cc.CovariateStrata(cov, ["const"], bins=2),
+        ):
+            with pytest.raises(cc.InputError):
+                next(cc.iterNull(rawBlock, options=shiftOpts, strata=badStrata))
+
+        rawSig = tmp_path / "sig.bedGraph"
+        rawSig.write_text("".join(f"chr1\t{i * 10}\t{(i + 1) * 10}\t{i}\n" for i in range(24)))
+        bgSig = cc.prepareIndex(rawSig, "BEDGRAPH", targetPath=tmp_path / "sig.bg.gz")
+        with cc.openSources([cc.SourceSpec(bgSig, "BEDGRAPH", "s")], grid) as reader:
+            with pytest.raises(cc.InputError):
+                next(
+                    reader.iterNull(
+                        options=shiftOpts,
+                        strata=cc.CovariateStrata(cov, ["const"], bins=2),
+                    )
+                )
+

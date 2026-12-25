@@ -9,10 +9,18 @@ from .sources import (
     selectionGroups,
 )
 from .fragmentLength import FragmentLengthOptions
-from .mappabilityScores import Mappability
+from .covariates import (
+    GenomicCovariates,
+    IntervalMoments,
+    TrackSpec,
+    MaskSpec,
+    MappabilityQuery,
+    SequenceQuery,
+    TrackQuery,
+    MaskQuery,
+)
 from .lengthScale import (
     LengthScaleOptions,
-    correctMappabilityCounts,
     estimateLengthScaleCounts,
 )
 from .counting import (
@@ -25,7 +33,14 @@ from .counting import (
 )
 from .normalization import LibraryTotals, Normalization, estimateSizeFactors
 from .transforms import logTransform
-from .null import NullOptions, EmpiricalNull, iterNull, estimateNull
+from .null import (
+    BlockStrata,
+    CovariateStrata,
+    NullOptions,
+    EmpiricalNull,
+    iterNull,
+    estimateNull,
+)
 from .exceptions import (
     InputError,
     SelectionError,
@@ -47,7 +62,7 @@ from .genomes import (
     assemblyBlacklistRanges,
 )
 
-__version__ = "0.7.3b0"
+__version__ = "0.10.0b0"
 
 __all__ = [
     "InputError",
@@ -64,10 +79,16 @@ __all__ = [
     "AllocationError",
     "EstimateWarning",
     "LengthScaleOptions",
-    "correctMappabilityCounts",
     "estimateLengthScaleCounts",
     "FragmentLengthOptions",
-    "Mappability",
+    "GenomicCovariates",
+    "IntervalMoments",
+    "TrackSpec",
+    "MaskSpec",
+    "MappabilityQuery",
+    "SequenceQuery",
+    "TrackQuery",
+    "MaskQuery",
     "countModes",
     "sourceKinds",
     "CountOptions",
@@ -86,6 +107,8 @@ __all__ = [
     "prepareIndex",
     "selectionGroups",
     "logTransform",
+    "BlockStrata",
+    "CovariateStrata",
     "NullOptions",
     "EmpiricalNull",
     "iterNull",

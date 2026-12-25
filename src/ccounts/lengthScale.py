@@ -945,6 +945,59 @@ def _estimateLengthScale(
     return result
 
 
+def _musicCorrectMappabilityCounts(counts, donorBins, binSizeBP, *, windowBP=2000):
+    r"""Borrow from proximal bins to correct mappability-affected counts
+
+    References
+    ----------
+    Harmanci, Rozowsky and Gerstein (2014), MUSIC.
+    https://doi.org/10.1186/s13059-014-0474-3
+    """
+    from . import _native
+
+    values = np.asarray(counts)
+    donors = np.asarray(donorBins)
+    if (
+        values.ndim != 3
+        or min(values.shape) < 1
+        or donors.shape != values.shape
+        or donors.dtype != np.dtype(bool)
+    ):
+        raise InputError(kind="array")
+
+    binSizeBP = checkedInteger(binSizeBP, "binSizeBP", 1)
+    windowBP = checkedInteger(windowBP, "windowBP", 1)
+    checkCountValues(values)
+    if np.any(values.sum(axis=2, dtype=np.float64) > 2**52):
+        raise CountError()
+
+    result = values.copy() if values.dtype.kind in "iu" else values.astype(np.int64)
+    radius = min(windowBP // (2 * binSizeBP), values.shape[2] - 1)
+    if radius == 0:
+        return result
+
+    for block in range(values.shape[0]):
+        for sample in range(values.shape[1]):
+            signal = np.ascontiguousarray(values[block, sample], dtype=np.int64)
+            eligible = donors[block, sample]
+
+            if radius == len(signal) - 1:
+                # every bin uses the same donors, so find their middle count once
+                selected = signal[eligible]
+                if len(selected):
+                    median = np.partition(selected, len(selected) // 2)[
+                        len(selected) // 2
+                    ]
+                    result[block, sample] = np.maximum(signal, median)
+                continue
+
+            result[block, sample] = _native.musicCorrectMappabilityCounts(
+                signal, np.ascontiguousarray(eligible, dtype=np.uint8), radius
+            )
+
+    return result
+
+
 # public API
 
 
@@ -1085,59 +1138,6 @@ class LengthScaleOptions:
             "mean",
         ):
             raise InputError(kind="option", context="filterType")
-
-
-def correctMappabilityCounts(counts, donorBins, binSizeBP, *, windowBP=2000):
-    r"""Borrow from proximal bins to correct mappability-affected counts
-
-    References
-    ----------
-    Harmanci, Rozowsky and Gerstein (2014), MUSIC.
-    https://doi.org/10.1186/s13059-014-0474-3
-    """
-    from . import _native
-
-    values = np.asarray(counts)
-    donors = np.asarray(donorBins)
-    if (
-        values.ndim != 3
-        or min(values.shape) < 1
-        or donors.shape != values.shape
-        or donors.dtype != np.dtype(bool)
-    ):
-        raise InputError(kind="array")
-
-    binSizeBP = checkedInteger(binSizeBP, "binSizeBP", 1)
-    windowBP = checkedInteger(windowBP, "windowBP", 1)
-    checkCountValues(values)
-    if np.any(values.sum(axis=2, dtype=np.float64) > 2**52):
-        raise CountError()
-
-    result = values.copy() if values.dtype.kind in "iu" else values.astype(np.int64)
-    radius = min(windowBP // (2 * binSizeBP), values.shape[2] - 1)
-    if radius == 0:
-        return result
-
-    for block in range(values.shape[0]):
-        for sample in range(values.shape[1]):
-            signal = np.ascontiguousarray(values[block, sample], dtype=np.int64)
-            eligible = donors[block, sample]
-
-            if radius == len(signal) - 1:
-                # every bin uses the same donors, so find their middle count once
-                selected = signal[eligible]
-                if len(selected):
-                    median = np.partition(selected, len(selected) // 2)[
-                        len(selected) // 2
-                    ]
-                    result[block, sample] = np.maximum(signal, median)
-                continue
-
-            result[block, sample] = _native.musicCorrectMappabilityCounts(
-                signal, np.ascontiguousarray(eligible, dtype=np.uint8), radius
-            )
-
-    return result
 
 
 def estimateLengthScaleCounts(

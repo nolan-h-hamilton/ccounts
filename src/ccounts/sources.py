@@ -46,7 +46,7 @@ def readChromSizes(path):
 
 @dataclass(frozen=True)
 class GridSpec:
-    """Chromosome lengths and a bin grid anchored at each chromosome's start.
+    """Chromosome lengths and a bin grid aligned at each chromosome's start.
 
     Attributes
     ----------
@@ -96,6 +96,17 @@ class GridSpec:
         # adjusts the last bin if shorter than binSizeBP
         widths[-1] = end - start - (count - 1) * self.binSizeBP
         return widths
+
+    def binEdges(self, chromosome, startBP=0, endBP=None):
+        """Return bin start and end arrays for a region on one chromosome."""
+        if endBP is None:
+            if chromosome not in self.chromosomeSizes:
+                raise SourceError(kind="missing")
+            endBP = self.chromosomeSizes[chromosome]
+        start, end = self.checkRegion(chromosome, startBP, endBP)
+        starts = np.arange(start, end, self.binSizeBP, dtype=np.int64)
+        ends = np.minimum(starts + self.binSizeBP, end)
+        return starts, ends
 
 
 @dataclass(frozen=True)
@@ -567,7 +578,7 @@ def prepareIndex(path, sourceKind, *, targetPath=None, threads=1):
     from . import _native
 
     checkedInteger(threads, "threads", 1, 65535)
-    if sourceKind not in ("BAM", "FRAGMENTS", "BEDGRAPH"):
+    if sourceKind not in ("BAM", "FRAGMENTS", "BEDGRAPH", "FASTA"):
         raise SourceError()
     if sourceKind == "BEDGRAPH" and targetPath is None:
         raise InputError()
