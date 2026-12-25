@@ -143,6 +143,10 @@ class CountBlock:
         object.__setattr__(self, "countModes", tuple(self.countModes))
         object.__setattr__(self, "noiseAvailable", tuple(available))
 
+    def binEdges(self):
+        """Return bin start and end arrays aligned with block values."""
+        return self.grid.binEdges(self.chromosome, self.startBP, self.endBP)
+
 
 class _H5ADFile:
     def __init__(self, path, grid):

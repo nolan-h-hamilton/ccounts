@@ -1028,15 +1028,43 @@ def testUnifiedQueryForGridCustomGenomeAndLifecycle(tmp_path):
         )
 
         grid = cc.GridSpec(sizes, binSizeBP=40)
+        gridStarts, gridEnds = grid.binEdges("contigA")
+        assert gridStarts.dtype == np.int64 and gridEnds.dtype == np.int64
+        np.testing.assert_array_equal(gridEnds - gridStarts, grid.binWidths("contigA", 0, 300))
+        with pytest.raises(cc.SourceError):
+            grid.binEdges("missing")
+
         gridFull = cov.forGrid(grid, "contigA", ["GC", "cnv", "roi"])
-        gridStarts = np.arange(0, 300, 40, dtype=np.int64)
-        gridEnds = np.minimum(gridStarts + 40, 300)
         for key, arr in gridFull.items():
             np.testing.assert_array_equal(arr, cov.query("contigA", gridStarts, gridEnds, [key])[key])
         gridSub = cov.forGrid(grid, "contigA", {"gc": "GC"}, startBP=40, endBP=160)
         np.testing.assert_array_equal(
             gridSub["gc"], cov.sequence("contigA", [40, 80, 120], [80, 120, 160], "GC")
         )
+
+        # check CountBlock.binEdges and GenomicCovariates.forBlock against reader output
+        indexedTrack = tmp_path / "cnv.bedGraph.gz"
+        cc.prepareIndex(str(trackPath), "BEDGRAPH", targetPath=str(indexedTrack))
+        with cc.openSources([cc.SourceSpec(str(indexedTrack), "BEDGRAPH", "s1")], grid) as reader:
+            fullBlock = reader.readRegion("contigA", 0, 300)
+            subBlock = reader.readRegion("contigA", 40, 160)
+        blockStarts, blockEnds = fullBlock.binEdges()
+        np.testing.assert_array_equal(blockStarts, gridStarts)
+        np.testing.assert_array_equal(blockEnds, gridEnds)
+        np.testing.assert_array_equal(
+            cov.sequence(subBlock.chromosome, *subBlock.binEdges(), "GC"), gridSub["gc"]
+        )
+        for key, arr in cov.forBlock(fullBlock, ["GC", "cnv", "roi"]).items():
+            np.testing.assert_array_equal(arr, gridFull[key])
+        np.testing.assert_array_equal(cov.forBlock(subBlock, {"gc": "GC"})["gc"], gridSub["gc"])
+        with pytest.raises(cc.InputError):
+            cov.forBlock(grid, ["GC"])
+        mismatchBlock = cc.CountBlock(
+            np.zeros((1, 4), dtype=np.float32), ("s1",), cc.GridSpec({"contigA": 160}, 40),
+            "contigA", 0, 160, ("score",), ("bedgraph",),
+        )
+        with pytest.raises(cc.InputError):
+            cov.forBlock(mismatchBlock, ["GC"])
 
         # reject repeated, unknown, or empty feature lists
         for badFeatures in (["GC", "GC"], ["unknownFeature"], []):
@@ -1053,6 +1081,7 @@ def testUnifiedQueryForGridCustomGenomeAndLifecycle(tmp_path):
         lambda: cov.mask("contigA", 0, 10, "roi"),
         lambda: cov.query("contigA", [0], [10], ["GC"]),
         lambda: cov.forGrid(grid, "contigA", ["GC"]),
+        lambda: cov.forBlock(fullBlock, ["GC"]),
     ):
         with pytest.raises(cc.SourceError, match="Reader is closed"):
             closedCall()

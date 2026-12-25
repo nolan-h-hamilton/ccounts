@@ -25,7 +25,7 @@ from .checks import (
     checkedReal,
     validIdentifier,
 )
-from .counting import bedGraphIndex
+from .counting import CountBlock, bedGraphIndex
 from .exceptions import InputError, SourceError
 from .genomes import assemblyBlacklistRanges
 from .covariateCache import ensureAssemblyMappability, ensureAssemblyTwoBit
@@ -1200,10 +1200,19 @@ class GenomicCovariates:
             raise SourceError(kind="missing", context=str(chromosome))
         if grid.chromosomeSizes[chromosome] != self._chromosomeSizes[chromosome]:
             raise InputError(kind="grid", context=chromosome)
-        if endBP is None:
-            endBP = grid.chromosomeSizes[chromosome]
-        # check grid region and form contiguous bin edges
-        start, end = grid.checkRegion(chromosome, startBP, endBP)
-        starts = np.arange(start, end, grid.binSizeBP, dtype=np.int64)
-        ends = np.minimum(starts + grid.binSizeBP, end)
+        starts, ends = grid.binEdges(chromosome, startBP, endBP)
         return self.query(chromosome, starts, ends, features)
+
+    @_locked
+    def forBlock(self, block, features):
+        """Evaluate multiple covariates over the bins of a CountBlock."""
+        self._checkOpen()
+        if not isinstance(block, CountBlock):
+            raise InputError(kind="option", context="block")
+        return self.forGrid(
+            block.grid,
+            block.chromosome,
+            features,
+            startBP=block.startBP,
+            endBP=block.endBP,
+        )
