@@ -5,7 +5,8 @@ include ZLIB_LICENSE.txt
 include .github/scripts/installHDF5.sh
 recursive-include src/ccounts *.pyx *.pxd *.pxi *.h *.c
 recursive-include src/ccounts/data/gaps *.bed.gz *.json
-recursive-include src/ccounts/mappability *.npz *.json
+exclude src/ccounts/mappability/*.npz
+include src/ccounts/mappability/hg38.k50.npz src/ccounts/mappability/mm10.k50.npz
 include scripts/buildMappability.py scripts/buildMappability.cpp
 include scripts/verifyMappability.py
 graft vendor/htslib

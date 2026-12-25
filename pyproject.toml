@@ -34,8 +34,8 @@ include-package-data = false
 ccounts = [
     "data/gaps/*.bed.gz",
     "data/gaps/*.json",
-    "mappability/*.npz",
-    "mappability/*.json",
+    "mappability/hg38.k50.npz",
+    "mappability/mm10.k50.npz",
 ]
 
 [tool.setuptools.packages.find]

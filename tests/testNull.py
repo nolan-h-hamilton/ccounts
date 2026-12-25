@@ -417,6 +417,17 @@ def _writeMinimalTwoBit(path, chrom, sequence):
     return path
 
 
+def _writeMappabilityNpz(path, runLengthsByChrom):
+    arrays = {
+        chrom: np.ascontiguousarray(
+            np.asarray(runs, dtype="<u4").view(np.uint8).reshape(-1, 4).T
+        )
+        for chrom, runs in runLengthsByChrom.items()
+    }
+    np.savez(path, **arrays)
+    return path
+
+
 def testCovariateStratifiedNulls(tmp_path):
     assembly = "sacCer3"
     chrom = "chrI"
@@ -435,6 +446,12 @@ def testCovariateStratifiedNulls(tmp_path):
     regionSeq = "".join(gcBlocks)
     fullSeq = "A" * regionStart + regionSeq + "A" * (chromLen - regionEnd)
     twoBitPath = _writeMinimalTwoBit(tmp_path / "sac.2bit", chrom, fullSeq)
+
+    # build local mappability map with alternating unique runs over [2000, 2800)
+    mappabilityPath = _writeMappabilityNpz(
+        tmp_path / "sac.k50.npz",
+        {chrom: [regionStart, 200, 200, 200, chromLen - (regionStart + 600)]},
+    )
 
     # build CNV track with two levels across [2000, 2800)
     midBP = regionStart + (nBins // 2) * binSize
@@ -464,8 +481,10 @@ def testCovariateStratifiedNulls(tmp_path):
         cc.GenomicCovariates(
             assembly,
             chromosomeSizes={chrom: chromLen},
+            mappability=mappabilityPath,
             sequence=twoBitPath,
             tracks={"cnv": cnvPath},
+            allowDownload=False,
         ) as cov,
         cc.openSources([cc.SourceSpec(indexedSignal, "BEDGRAPH", "s")], grid) as reader,
     ):

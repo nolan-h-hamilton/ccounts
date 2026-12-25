@@ -43,8 +43,8 @@ class SourceError(_Message, ValueError):
         "index": "Source index required",
         "closed": "Reader is closed",
         "io": "Input/output operation failed",
-        "offline": "Download disabled in offline mode",
-        "checksum": "Downloaded sequence failed integrity check",
+        "offline": "Covariate download disabled in offline mode",
+        "checksum": "Downloaded covariate file failed integrity check",
     }
 
 

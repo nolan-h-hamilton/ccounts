@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
+import zipfile
+import zlib
 
 import numpy as np
 
@@ -26,7 +28,7 @@ from .checks import (
 from .counting import bedGraphIndex
 from .exceptions import InputError, SourceError
 from .genomes import assemblyBlacklistRanges
-from .sequenceCache import ensureAssemblyTwoBit
+from .covariateCache import ensureAssemblyMappability, ensureAssemblyTwoBit
 from .sources import GridSpec
 
 _UNSET = object()
@@ -530,7 +532,8 @@ def _buildTrackTable(starts, ends, values, invalidStarts, invalidEnds, length):
 class GenomicCovariates:
     """Query local genomic covariates at arbitrary intervals across a genome assembly.
 
-    - Unique mappability maps across 15 assemblies.
+    - Unique mappability maps across 15 assemblies (hg38 and mm10 bundled; others
+      downloaded on demand into the cache), or from a local .npz path via ``mappability``.
     - Sequence composition from local .2bit or indexed FASTA files, or cached assembly .2bit downloads.
     - Generic continuous tracks.
     - Genomic masks.
@@ -543,6 +546,7 @@ class GenomicCovariates:
         assembly: str | None = None,
         *,
         chromosomeSizes: Mapping[str, int] | None = None,
+        mappability: str | Path | None = None,
         sequence: str | Path | None = None,
         tracks: Mapping[str, str | Path | TrackSpec | Mapping] | None = None,
         masks: Mapping[str, str | Path | MaskSpec | Mapping] | None = None,
@@ -554,6 +558,7 @@ class GenomicCovariates:
         maxCached = checkedInteger(maxCachedChromosomes, "maxCachedChromosomes", 1)
         if allowDownload is not None and type(allowDownload) is not bool:
             raise InputError(kind="option", context="allowDownload")
+        mappabilityPath = None if mappability is None else _checkedPath(mappability, "mappability")
         sequencePath = None if sequence is None else _checkedPath(sequence, "sequence")
         if cacheDir is not None and (
             not isinstance(cacheDir, (str, Path))
@@ -612,6 +617,7 @@ class GenomicCovariates:
         self._closed = False
         self._assembly = assembly
         self._chromosomeSizes = sizes
+        self._mappabilityPath = mappabilityPath
         self._sequencePath = sequencePath
         self._cacheDir = cacheDir
         self._allowDownload = allowDownload
@@ -712,11 +718,36 @@ class GenomicCovariates:
             return cached
 
         length = self._chromosomeSizes[chromosome]
-        resource = files("ccounts") / "mappability" / f"{self._assembly}.k50.npz"
-        with resource.open("rb") as source, np.load(source, allow_pickle=False) as archive:
-            if chromosome not in archive:
-                raise SourceError(kind="missing", context=f"{self._assembly}/{chromosome}")
-            runBytes = archive[chromosome]
+        # use local file, bundled resource, or cached download
+        if self._mappabilityPath is not None:
+            target = Path(self._mappabilityPath)
+            fileContext = self._mappabilityPath
+            missingPrefix = self._mappabilityPath
+        else:
+            resource = files("ccounts") / "mappability" / f"{self._assembly}.k50.npz"
+            if resource.is_file():
+                target = resource
+                fileContext = str(resource)
+            else:
+                target = ensureAssemblyMappability(
+                    self._assembly, cacheDir=self._cacheDir, allowDownload=self._allowDownload
+                )
+                fileContext = str(target)
+            missingPrefix = self._assembly
+
+        try:
+            with target.open("rb") as source:
+                loaded = np.load(source, allow_pickle=False)
+                if not isinstance(loaded, np.lib.npyio.NpzFile):
+                    raise SourceError(kind="file", context=fileContext)
+                with loaded as archive:
+                    if chromosome not in archive:
+                        raise SourceError(kind="missing", context=f"{missingPrefix}/{chromosome}")
+                    runBytes = archive[chromosome]
+        except SourceError:
+            raise
+        except (OSError, EOFError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
+            raise SourceError(kind="file", context=fileContext) from exc
 
         edges = checkedMappabilityEdges(runBytes, length, self.k)
         starts = edges[1:-1:2]
@@ -911,7 +942,7 @@ class GenomicCovariates:
         return self._cachePut(cache, chromosome, _MaskTable(*_mergeIntervalList(intervals, length)))
 
     def _scoreMappability(self, chromosome, starts, ends, measure, flankBP):
-        if self._assembly is None:
+        if self._assembly is None and self._mappabilityPath is None:
             raise SourceError(kind="missing", context="mappability")
         from . import _covariates
 
@@ -1028,7 +1059,10 @@ class GenomicCovariates:
 
     @_locked
     def mappability(self, chromosome, starts, ends, *, measure="multiRead", flankBP=0):
-        """Score bundled 50-bp unique mappability over arbitrary intervals on a chromosome.
+        """Score 50-bp unique mappability over arbitrary intervals on a chromosome.
+
+        Reads a local .npz path from ``mappability`` if given; otherwise uses bundled
+        maps for hg38 and mm10 or downloads other assemblies on demand into the cache.
 
         Measures:
 

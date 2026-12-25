@@ -12,7 +12,7 @@ import pysam
 import pytest
 
 import ccounts as cc
-from ccounts import sequenceCache
+from ccounts import covariateCache, covariates
 from ccounts._covariates import _intervalPrefix
 
 _TWO_BIT_CODE = {"T": 0, "C": 1, "A": 2, "G": 3}
@@ -98,6 +98,17 @@ def _writeFasta(path, sequences, lineWidth=60):
         for pos in range(0, len(seq), lineWidth):
             lines.append(seq[pos : pos + lineWidth] + "\n")
     path.write_text("".join(lines), encoding="ascii")
+    return path
+
+
+def _writeMappabilityNpz(path, runLengthsByChrom):
+    arrays = {
+        chrom: np.ascontiguousarray(
+            np.asarray(runs, dtype="<u4").view(np.uint8).reshape(-1, 4).T
+        )
+        for chrom, runs in runLengthsByChrom.items()
+    }
+    np.savez(path, **arrays)
     return path
 
 
@@ -191,13 +202,22 @@ def _bruteTrack(intervals, chromLength, starts, ends, stat, fill, flankBP):
 
 def testMappabilityIntervals():
     resourceDir = files("ccounts") / "mappability"
+    bundledAssemblies = ("hg38", "mm10")
+    for assembly in bundledAssemblies:
+        assert (resourceDir / f"{assembly}.k50.npz").is_file()
+
     for assembly, sizes in cc.assemblyChromosomeSizes.items():
+        resourceFile = resourceDir / f"{assembly}.k50.npz"
+        if assembly not in bundledAssemblies and not resourceFile.is_file():
+            continue
         chromosome = next(iter(sizes))
         length = sizes[chromosome]
-        cov = cc.GenomicCovariates(assembly, chromosomeSizes=sizes)
-        subset = cc.GenomicCovariates(assembly, chromosomeSizes={chromosome: length})
+        cov = cc.GenomicCovariates(assembly, allowDownload=False)
+        subset = cc.GenomicCovariates(
+            assembly, chromosomeSizes={chromosome: length}, allowDownload=False
+        )
         assert subset.chromosomeSizes == {chromosome: length}
-        with (resourceDir / f"{assembly}.k50.npz").open("rb") as source:
+        with resourceFile.open("rb") as source:
             with np.load(source, allow_pickle=False) as archive:
                 runLengths = (
                     np.ascontiguousarray(archive[chromosome].T).view("<u4").reshape(-1)
@@ -294,42 +314,42 @@ def testMappabilityIntervals():
         cov.close()
         subset.close()
 
-    # verify flankBP agreement across all four mappability measures and query() / forGrid()
-    with cc.GenomicCovariates("sacCer3") as yeastCov:
-        chrom = "chrI"
-        chromLen = yeastCov.chromosomeSizes[chrom]
+    # check flankBP agreement across all four mappability measures on bundled mm10
+    with cc.GenomicCovariates("mm10", allowDownload=False) as mm10Cov:
+        chrom = "chr19"
+        chromLen = mm10Cov.chromosomeSizes[chrom]
         flankStarts = np.array([0, 10, 50, 200, 1500, chromLen - 75, chromLen - 10], dtype=np.int64)
         flankEnds = np.minimum(flankStarts + 50, chromLen)
         for flankBP in (0, 25, 225, 1000):
             expStarts = np.maximum(0, flankStarts - flankBP)
             expEnds = np.minimum(chromLen, flankEnds + flankBP)
             for measure in ("multiRead", "meanMultiRead", "singleRead", "uniqueStart"):
-                expectedFlanked = yeastCov.mappability(chrom, expStarts, expEnds, measure=measure)
-                actualFlanked = yeastCov.mappability(
+                expectedFlanked = mm10Cov.mappability(chrom, expStarts, expEnds, measure=measure)
+                actualFlanked = mm10Cov.mappability(
                     chrom, flankStarts, flankEnds, measure=measure, flankBP=flankBP
                 )
                 np.testing.assert_array_equal(actualFlanked, expectedFlanked)
-                # unsorted / reversed order must match exact expanded coordinates
+                # out-of-order coordinates must match exact expanded coordinates
                 np.testing.assert_array_equal(
-                    yeastCov.mappability(
+                    mm10Cov.mappability(
                         chrom, flankStarts[::-1], flankEnds[::-1], measure=measure, flankBP=flankBP
                     ),
                     expectedFlanked[::-1],
                 )
                 assert (
-                    yeastCov.mappability(
+                    mm10Cov.mappability(
                         chrom, int(flankStarts[1]), int(flankEnds[1]),
                         measure=measure, flankBP=flankBP,
                     )
                     == expectedFlanked[1]
                 )
-                queried = yeastCov.query(
+                queried = mm10Cov.query(
                     chrom, flankStarts, flankEnds,
                     {"m": cc.MappabilityQuery(measure=measure, flankBP=flankBP)},
                 )
                 np.testing.assert_array_equal(queried["m"], expectedFlanked)
-        grid = cc.GridSpec({"chrI": chromLen}, binSizeBP=50)
-        gridRes = yeastCov.forGrid(
+        grid = cc.GridSpec({chrom: chromLen}, binSizeBP=50)
+        gridRes = mm10Cov.forGrid(
             grid, chrom, {"m500": cc.MappabilityQuery("multiRead", flankBP=225)},
             startBP=0, endBP=500,
         )
@@ -337,12 +357,15 @@ def testMappabilityIntervals():
         gridEnds = gridStarts + 50
         np.testing.assert_array_equal(
             gridRes["m500"],
-            yeastCov.mappability(
+            mm10Cov.mappability(
                 chrom, np.maximum(0, gridStarts - 225), np.minimum(chromLen, gridEnds + 225)
             ),
         )
 
-    cov = cc.GenomicCovariates(assembly)
+    assembly = "mm10"
+    chromosome = "chr19"
+    length = cc.assemblyChromosomeSizes[assembly][chromosome]
+    cov = cc.GenomicCovariates(assembly, allowDownload=False)
     for start, end in (
         (0, 0),
         (-1, 1),
@@ -1064,11 +1087,73 @@ def testUnifiedQueryForGridCustomGenomeAndLifecycle(tmp_path):
             chromosomeSizes=sizes, tracks={"shared": trackPath}, masks={"shared": maskMap}
         )
 
-    # query mappability, blacklist, gaps, and sequence together on sacCer3
+    # check local mappability archive on assembly=None and replacing bundled map
+    customMapPath = _writeMappabilityNpz(tmp_path / "custom_map.npz", {"contigA": [50, 100, 150]})
+    with cc.GenomicCovariates(
+        assembly=None,
+        chromosomeSizes=sizes,
+        mappability=customMapPath,
+        sequence=twoBitPath,
+        allowDownload=False,
+    ) as customMapCov:
+        np.testing.assert_array_equal(
+            customMapCov.mappability("contigA", starts, ends, measure="uniqueStart"),
+            [0.0, 1.0, 0.0, 0.0],
+        )
+        np.testing.assert_array_equal(
+            customMapCov.mappability("contigA", starts, ends, measure="singleRead"),
+            [0.0, 1.0, 49 / 50, 0.0],
+        )
+        queriedMap = customMapCov.query("contigA", starts, ends, ["mappability", "GC"])
+        np.testing.assert_array_equal(
+            queriedMap["mappability"], customMapCov.mappability("contigA", starts, ends)
+        )
+        with pytest.raises(cc.SourceError, match="Unknown source or chromosome"):
+            customMapCov.mappability("contigB", 0, 50)
+
+    mm10Len = cc.assemblyChromosomeSizes["mm10"]["chr19"]
+    overrideMapPath = _writeMappabilityNpz(
+        tmp_path / "override_mm10.npz", {"chr19": [0, 500, mm10Len - 500]}
+    )
+    with (
+        cc.GenomicCovariates("mm10", chromosomeSizes={"chr19": mm10Len}, allowDownload=False) as baseCov,
+        cc.GenomicCovariates(
+            "mm10",
+            chromosomeSizes={"chr19": mm10Len},
+            mappability=overrideMapPath,
+            allowDownload=False,
+        ) as overrideCov,
+    ):
+        assert baseCov.mappability("chr19", 0, 500, measure="uniqueStart") == 0.0
+        assert overrideCov.mappability("chr19", 0, 500, measure="uniqueStart") == 1.0
+
+    # reject missing, non-archive, and corrupt local mappability paths
+    corruptMapPath = tmp_path / "corrupt.npz"
+    corruptMapPath.write_bytes(b"not a zip archive")
+    npyMapPath = tmp_path / "plain_array.npy"
+    np.save(npyMapPath, np.zeros((4, 3), dtype=np.uint8))
+    for badPath in (tmp_path / "missing.npz", corruptMapPath, npyMapPath):
+        with cc.GenomicCovariates(
+            chromosomeSizes=sizes, mappability=badPath, allowDownload=False
+        ) as badMapCov:
+            with pytest.raises(cc.SourceError, match="Invalid input file"):
+                badMapCov.mappability("contigA", 0, 50)
+    for badArg in ("", 123):
+        with pytest.raises(cc.SourceError, match="Invalid input file"):
+            cc.GenomicCovariates(chromosomeSizes=sizes, mappability=badArg)
+
+    # query local mappability, blacklist, gaps, and sequence together on sacCer3
     sacLen = cc.assemblyChromosomeSizes["sacCer3"]["chrI"]
     sacTwoBit = _writeTwoBit(tmp_path / "sacCer3.2bit", {"chrI": ("ACGT" * (sacLen // 4 + 1))[:sacLen]})
+    sacMapPath = _writeMappabilityNpz(
+        tmp_path / "sacCer3_local.k50.npz", {"chrI": [100, 1500, sacLen - 1600]}
+    )
     with cc.GenomicCovariates(
-        "sacCer3", chromosomeSizes={"chrI": sacLen}, sequence=sacTwoBit
+        "sacCer3",
+        chromosomeSizes={"chrI": sacLen},
+        mappability=sacMapPath,
+        sequence=sacTwoBit,
+        allowDownload=False,
     ) as sacCov:
         out = sacCov.query(
             "chrI",
@@ -1092,19 +1177,34 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
     chrom = "chrI"
     length = cc.assemblyChromosomeSizes[assembly][chrom]
     seqText = ("GGCCAATT" * (length // 8 + 1))[:length]
-    servedPath = _writeTwoBit(tmp_path / "served.2bit", {chrom: seqText})
-    payload = servedPath.read_bytes()
-    digest = hashlib.sha256(payload).hexdigest()
+    servedSeqPath = _writeTwoBit(tmp_path / "served.2bit", {chrom: seqText})
+    seqPayload = servedSeqPath.read_bytes()
+    seqDigest = hashlib.sha256(seqPayload).hexdigest()
 
+    servedMapPath = _writeMappabilityNpz(
+        tmp_path / "served.k50.npz", {chrom: [100, 400, length - 500]}
+    )
+    mapPayload = servedMapPath.read_bytes()
+    mapDigest = hashlib.sha256(mapPayload).hexdigest()
+
+    payloads = {
+        f"/{assembly}.2bit": seqPayload,
+        f"/{assembly}.k50.npz": mapPayload,
+    }
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
+            body = payloads.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(payload)
+            self.wfile.write(body)
 
         def log_message(self, format, *args):
             pass
@@ -1114,41 +1214,56 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
+    bundledChrom = "chr19"
+    bundledLen = cc.assemblyChromosomeSizes["mm10"][bundledChrom]
     trackPath = tmp_path / "cnv.bedGraph"
-    trackPath.write_text(f"{chrom}\t0\t1000\t2.0\n", encoding="utf-8")
+    trackPath.write_text(f"{bundledChrom}\t0\t1000\t2.0\n", encoding="utf-8")
 
     try:
-        url = f"http://127.0.0.1:{port}/{assembly}.2bit"
-        patchedSources = MappingProxyType(
+        seqUrl = f"http://127.0.0.1:{port}/{assembly}.2bit"
+        mapUrl = f"http://127.0.0.1:{port}/{assembly}.k50.npz"
+        patchedSeqSources = MappingProxyType(
             {
-                assembly: sequenceCache._SequenceSource(
-                    url=url, sha256=digest, filename=f"{assembly}.2bit"
+                assembly: covariateCache._CachedSource(
+                    url=seqUrl, sha256=seqDigest, filename=f"{assembly}.2bit"
+                ),
+                "mm10": covariateCache._CachedSource(
+                    url=seqUrl, sha256=seqDigest, filename="mm10.2bit"
+                ),
+            }
+        )
+        patchedMapSources = MappingProxyType(
+            {
+                assembly: covariateCache._CachedSource(
+                    url=mapUrl, sha256=mapDigest, filename=f"{assembly}.k50.npz"
                 )
             }
         )
-        monkeypatch.setattr(sequenceCache, "assemblySequenceSources", patchedSources)
+        monkeypatch.setattr(covariateCache, "assemblySequenceSources", patchedSeqSources)
+        monkeypatch.setattr(covariateCache, "assemblyMappabilitySources", patchedMapSources)
         monkeypatch.delenv("CCOUNTS_OFFLINE", raising=False)
         monkeypatch.delenv("CCOUNTS_CACHE_DIR", raising=False)
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
-        # check zero downloads during setup and non-sequence queries
+        # check zero downloads on bundled mm10 for mappability, masks, and tracks
         emptyCache = tmp_path / "empty_cache"
         with cc.GenomicCovariates(
-            assembly,
-            chromosomeSizes={chrom: length},
+            "mm10",
+            chromosomeSizes={bundledChrom: bundledLen},
             tracks={"cnv": trackPath},
             cacheDir=emptyCache,
             allowDownload=False,
         ) as cov:
-            cov.mappability(chrom, [0, 100], [100, 200])
-            cov.mask(chrom, [0, 100], [100, 200], "blacklist")
-            cov.mask(chrom, [0, 100], [100, 200], "gaps")
-            cov.track(chrom, [0, 100], [100, 200], "cnv")
+            cov.mappability(bundledChrom, [0, 100], [100, 200])
+            cov.mask(bundledChrom, [0, 100], [100, 200], "blacklist")
+            cov.mask(bundledChrom, [0, 100], [100, 200], "gaps")
+            cov.track(bundledChrom, [0, 100], [100, 200], "cnv")
             assert len(requests) == 0
             with pytest.raises(cc.SourceError, match="offline"):
-                cov.sequence(chrom, [0], [100], "GC")
+                cov.sequence(bundledChrom, [0], [100], "GC")
             assert len(requests) == 0
 
-        # check CCOUNTS_OFFLINE blocks download
+        # check CCOUNTS_OFFLINE blocks sequence download
         monkeypatch.setenv("CCOUNTS_OFFLINE", "1")
         with cc.GenomicCovariates(
             assembly, chromosomeSizes={chrom: length}, cacheDir=emptyCache
@@ -1158,7 +1273,7 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
         assert len(requests) == 0
         monkeypatch.delenv("CCOUNTS_OFFLINE")
 
-        # check CCOUNTS_CACHE_DIR download and second-open cache hit
+        # check CCOUNTS_CACHE_DIR sequence download and second-open cache hit
         envCache = tmp_path / "env_cache"
         monkeypatch.setenv("CCOUNTS_CACHE_DIR", str(envCache))
         with cc.GenomicCovariates(assembly, chromosomeSizes={chrom: length}) as firstCov:
@@ -1166,22 +1281,22 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
         assert len(requests) == 1
         np.testing.assert_array_equal(gcFirst, [0.5, 0.5])
         assert (envCache / f"{assembly}.2bit").is_file()
-        assert list(envCache.glob("*.tmp")) == []
+        assert [entry.name for entry in envCache.iterdir()] == [f"{assembly}.2bit"]
 
         with cc.GenomicCovariates(assembly, chromosomeSizes={chrom: length}) as secondCov:
             gcSecond = secondCov.sequence(chrom, [0, 8], [8, 16], "GC")
         assert len(requests) == 1
         np.testing.assert_array_equal(gcSecond, gcFirst)
 
-        # check digest mismatch leaves no target or temp file behind
-        badSources = MappingProxyType(
+        # check sequence digest mismatch leaves no target or temp file behind
+        badSeqSources = MappingProxyType(
             {
-                assembly: sequenceCache._SequenceSource(
-                    url=url, sha256="0" * 64, filename=f"{assembly}.2bit"
+                assembly: covariateCache._CachedSource(
+                    url=seqUrl, sha256="0" * 64, filename=f"{assembly}.2bit"
                 )
             }
         )
-        monkeypatch.setattr(sequenceCache, "assemblySequenceSources", badSources)
+        monkeypatch.setattr(covariateCache, "assemblySequenceSources", badSeqSources)
         badCache = tmp_path / "bad_cache"
         with cc.GenomicCovariates(
             assembly, chromosomeSizes={chrom: length}, cacheDir=badCache
@@ -1189,8 +1304,95 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
             with pytest.raises(cc.SourceError, match="integrity"):
                 badCov.sequence(chrom, [0], [16], "GC")
         assert len(requests) == 2
-        assert not (badCache / f"{assembly}.2bit").exists()
-        assert list(badCache.glob("*.tmp")) == []
+        assert list(badCache.iterdir()) == []
+        monkeypatch.setattr(covariateCache, "assemblySequenceSources", patchedSeqSources)
+        monkeypatch.delenv("CCOUNTS_CACHE_DIR")
+
+        # omit bundled sacCer3 mappability as in wheel install
+        monkeypatch.setattr(covariates, "files", lambda pkg: tmp_path / "empty_pkg")
+
+        # check allowDownload=False and CCOUNTS_OFFLINE block mappability download
+        mapCache = tmp_path / "map_cache"
+        with cc.GenomicCovariates(
+            assembly,
+            chromosomeSizes={chrom: length},
+            cacheDir=mapCache,
+            allowDownload=False,
+        ) as offlineMapCov:
+            with pytest.raises(cc.SourceError, match="offline"):
+                offlineMapCov.mappability(chrom, [0, 100], [100, 500])
+        assert len(requests) == 2
+
+        monkeypatch.setenv("CCOUNTS_OFFLINE", "1")
+        with cc.GenomicCovariates(
+            assembly, chromosomeSizes={chrom: length}, cacheDir=mapCache
+        ) as envOfflineMapCov:
+            with pytest.raises(cc.SourceError, match="offline"):
+                envOfflineMapCov.mappability(chrom, [0, 100], [100, 500])
+        assert len(requests) == 2
+        monkeypatch.delenv("CCOUNTS_OFFLINE")
+
+        # check mappability download, SHA-256 verification, and cache hit
+        with cc.GenomicCovariates(
+            assembly, chromosomeSizes={chrom: length}, cacheDir=mapCache
+        ) as firstMapCov:
+            mapFirst = firstMapCov.mappability(
+                chrom, [0, 100], [100, 500], measure="uniqueStart"
+            )
+        assert len(requests) == 3
+        np.testing.assert_array_equal(mapFirst, [0.0, 1.0])
+        assert [entry.name for entry in mapCache.iterdir()] == [f"{assembly}.k50.npz"]
+
+        with cc.GenomicCovariates(
+            assembly, chromosomeSizes={chrom: length}, cacheDir=mapCache
+        ) as secondMapCov:
+            mapSecond = secondMapCov.mappability(
+                chrom, [0, 100], [100, 500], measure="uniqueStart"
+            )
+        assert len(requests) == 3
+        np.testing.assert_array_equal(mapSecond, mapFirst)
+
+        # check XDG_CACHE_HOME places sequences and mappability in separate directories
+        xdgCache = tmp_path / "xdg_cache"
+        monkeypatch.setenv("XDG_CACHE_HOME", str(xdgCache))
+        with cc.GenomicCovariates(assembly, chromosomeSizes={chrom: length}) as xdgCov:
+            xdgGC = xdgCov.sequence(chrom, [0, 8], [8, 16], "GC")
+            xdgMap = xdgCov.mappability(
+                chrom, [0, 100], [100, 500], measure="uniqueStart"
+            )
+        assert len(requests) == 5
+        np.testing.assert_array_equal(xdgGC, [0.5, 0.5])
+        np.testing.assert_array_equal(xdgMap, [0.0, 1.0])
+        assert (xdgCache / "ccounts" / "sequences" / f"{assembly}.2bit").is_file()
+        assert (xdgCache / "ccounts" / "mappability" / f"{assembly}.k50.npz").is_file()
+
+        with cc.GenomicCovariates(assembly, chromosomeSizes={chrom: length}) as xdgHitCov:
+            np.testing.assert_array_equal(
+                xdgHitCov.sequence(chrom, [0, 8], [8, 16], "GC"), xdgGC
+            )
+            np.testing.assert_array_equal(
+                xdgHitCov.mappability(chrom, [0, 100], [100, 500], measure="uniqueStart"),
+                xdgMap,
+            )
+        assert len(requests) == 5
+
+        # check mappability digest mismatch leaves no target or temp file behind
+        badMapSources = MappingProxyType(
+            {
+                assembly: covariateCache._CachedSource(
+                    url=mapUrl, sha256="0" * 64, filename=f"{assembly}.k50.npz"
+                )
+            }
+        )
+        monkeypatch.setattr(covariateCache, "assemblyMappabilitySources", badMapSources)
+        badMapCache = tmp_path / "bad_map_cache"
+        with cc.GenomicCovariates(
+            assembly, chromosomeSizes={chrom: length}, cacheDir=badMapCache
+        ) as badMapCov:
+            with pytest.raises(cc.SourceError, match="integrity"):
+                badMapCov.mappability(chrom, [0], [100])
+        assert len(requests) == 6
+        assert list(badMapCache.iterdir()) == []
     finally:
         server.shutdown()
         server.server_close()
