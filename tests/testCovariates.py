@@ -1172,7 +1172,7 @@ def testUnifiedQueryForGridCustomGenomeAndLifecycle(tmp_path):
         np.testing.assert_array_equal(out["gc"], [0.5, 0.5])
 
 
-def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
+def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch, capsys):
     assembly = "sacCer3"
     chrom = "chrI"
     length = cc.assemblyChromosomeSizes[assembly][chrom]
@@ -1271,6 +1271,7 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
             with pytest.raises(cc.SourceError, match="offline"):
                 offlineCov.sequence(chrom, [0], [100], "GC")
         assert len(requests) == 0
+        assert capsys.readouterr() == ("", "")
         monkeypatch.delenv("CCOUNTS_OFFLINE")
 
         # check CCOUNTS_CACHE_DIR sequence download and second-open cache hit
@@ -1282,11 +1283,21 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
         np.testing.assert_array_equal(gcFirst, [0.5, 0.5])
         assert (envCache / f"{assembly}.2bit").is_file()
         assert [entry.name for entry in envCache.iterdir()] == [f"{assembly}.2bit"]
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert (
+            f"Covariate sequence requires a sequence (.2bit) file "
+            f"and none was specified...downloading from {seqUrl}\n"
+            in err
+        )
+        assert f"{assembly}.2bit:" in err and "100%" in err
+        assert f"DONE.\nWriting to cache: {envCache / f'{assembly}.2bit'}\n" in err
 
         with cc.GenomicCovariates(assembly, chromosomeSizes={chrom: length}) as secondCov:
             gcSecond = secondCov.sequence(chrom, [0, 8], [8, 16], "GC")
         assert len(requests) == 1
         np.testing.assert_array_equal(gcSecond, gcFirst)
+        assert capsys.readouterr() == ("", "")
 
         # check sequence digest mismatch leaves no target or temp file behind
         badSeqSources = MappingProxyType(
@@ -1305,6 +1316,8 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
                 badCov.sequence(chrom, [0], [16], "GC")
         assert len(requests) == 2
         assert list(badCache.iterdir()) == []
+        out, err = capsys.readouterr()
+        assert out == "" and "DONE." not in err and "Writing to cache:" not in err
         monkeypatch.setattr(covariateCache, "assemblySequenceSources", patchedSeqSources)
         monkeypatch.delenv("CCOUNTS_CACHE_DIR")
 
@@ -1330,6 +1343,7 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
             with pytest.raises(cc.SourceError, match="offline"):
                 envOfflineMapCov.mappability(chrom, [0, 100], [100, 500])
         assert len(requests) == 2
+        assert capsys.readouterr() == ("", "")
         monkeypatch.delenv("CCOUNTS_OFFLINE")
 
         # check mappability download, SHA-256 verification, and cache hit
@@ -1342,6 +1356,15 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
         assert len(requests) == 3
         np.testing.assert_array_equal(mapFirst, [0.0, 1.0])
         assert [entry.name for entry in mapCache.iterdir()] == [f"{assembly}.k50.npz"]
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert (
+            f"Covariate mappability requires a mappability (.k50.npz) file "
+            f"and none was specified...downloading from {mapUrl}\n"
+            in err
+        )
+        assert f"{assembly}.k50.npz:" in err and "100%" in err
+        assert f"DONE.\nWriting to cache: {mapCache / f'{assembly}.k50.npz'}\n" in err
 
         with cc.GenomicCovariates(
             assembly, chromosomeSizes={chrom: length}, cacheDir=mapCache
@@ -1351,6 +1374,7 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch):
             )
         assert len(requests) == 3
         np.testing.assert_array_equal(mapSecond, mapFirst)
+        assert capsys.readouterr() == ("", "")
 
         # check XDG_CACHE_HOME places sequences and mappability in separate directories
         xdgCache = tmp_path / "xdg_cache"

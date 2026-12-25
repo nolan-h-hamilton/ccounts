@@ -3,10 +3,13 @@ import hashlib
 import http.client
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import MappingProxyType
 import urllib.error
 import urllib.request
+
+from tqdm import tqdm
 
 from .exceptions import InputError, SourceError
 
@@ -214,6 +217,8 @@ def _ensureCachedFile(
     sources,
     *,
     subdir,
+    covariateName,
+    resourceType,
     cacheDir=None,
     allowDownload=None,
     timeoutSeconds=60,
@@ -244,14 +249,38 @@ def _ensureCachedFile(
             delete=False,
         ) as handle:
             tmpPath = Path(handle.name)
-            # read download in 1 MiB blocks while updating SHA-256
+            sys.stderr.write(
+                f"Covariate {covariateName} requires a {resourceType} "
+                f"and none was specified...downloading from {source.url}\n"
+            )
+            sys.stderr.flush()
             with urllib.request.urlopen(source.url, timeout=timeoutSeconds) as response:
-                while True:
-                    block = response.read(1 << 20)
-                    if not block:
-                        break
-                    handle.write(block)
-                    hasher.update(block)
+                totalBytes = None
+                rawLength = response.headers.get("Content-Length")
+                if rawLength is not None:
+                    try:
+                        parsedLength = int(rawLength)
+                    except ValueError:
+                        parsedLength = 0
+                    if parsedLength > 0:
+                        totalBytes = parsedLength
+
+                # read 64 KiB blocks while updating SHA-256 and progress
+                with tqdm(
+                    total=totalBytes,
+                    unit="B",
+                    unit_scale=True,
+                    unit_divisor=1024,
+                    desc=source.filename,
+                    file=sys.stderr,
+                ) as progress:
+                    while True:
+                        block = response.read(1 << 16)
+                        if not block:
+                            break
+                        handle.write(block)
+                        hasher.update(block)
+                        progress.update(len(block))
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -261,6 +290,9 @@ def _ensureCachedFile(
             tmpPath = None
             raise SourceError(kind="checksum", context=assembly)
 
+        sys.stderr.write("DONE.\n")
+        sys.stderr.write(f"Writing to cache: {target}\n")
+        sys.stderr.flush()
         os.replace(tmpPath, target)
         tmpPath = None
         return target
@@ -288,6 +320,8 @@ def ensureAssemblyTwoBit(
         assembly,
         assemblySequenceSources,
         subdir="sequences",
+        covariateName="sequence",
+        resourceType="sequence (.2bit) file",
         cacheDir=cacheDir,
         allowDownload=allowDownload,
         timeoutSeconds=timeoutSeconds,
@@ -306,6 +340,8 @@ def ensureAssemblyMappability(
         assembly,
         assemblyMappabilitySources,
         subdir="mappability",
+        covariateName="mappability",
+        resourceType="mappability (.k50.npz) file",
         cacheDir=cacheDir,
         allowDownload=allowDownload,
         timeoutSeconds=timeoutSeconds,
