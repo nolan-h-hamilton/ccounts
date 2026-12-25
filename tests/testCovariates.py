@@ -1341,12 +1341,14 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch, capsys):
         with cc.GenomicCovariates(
             assembly, chromosomeSizes={chrom: length}, cacheDir=badCache
         ) as badCov:
-            with pytest.raises(cc.SourceError, match="integrity"):
+            with pytest.raises(cc.SourceError, match="integrity") as seqErr:
                 badCov.sequence(chrom, [0], [16], "GC")
         assert len(requests) == 2
         assert list(badCache.iterdir()) == []
+        assert seqUrl in str(seqErr.value) and "hgdownload.soe.ucsc.edu" in str(seqErr.value)
+        assert "sequence=..." in str(seqErr.value)
         out, err = capsys.readouterr()
-        assert out == "" and "DONE." not in err and "Writing to cache:" not in err
+        assert out == "" and "FAILED.\n" in err and "DONE." not in err and "Writing to cache:" not in err
         monkeypatch.setattr(covariateCache, "assemblySequenceSources", patchedSeqSources)
         monkeypatch.delenv("CCOUNTS_CACHE_DIR")
 
@@ -1442,10 +1444,12 @@ def testSequenceCacheDownloadAndZeroDownload(tmp_path, monkeypatch, capsys):
         with cc.GenomicCovariates(
             assembly, chromosomeSizes={chrom: length}, cacheDir=badMapCache
         ) as badMapCov:
-            with pytest.raises(cc.SourceError, match="integrity"):
+            with pytest.raises(cc.SourceError, match="integrity") as mapErr:
                 badMapCov.mappability(chrom, [0], [100])
         assert len(requests) == 6
         assert list(badMapCache.iterdir()) == []
+        assert mapUrl in str(mapErr.value) and "mappability=..." in str(mapErr.value)
+        assert "github.com/nolan-h-hamilton/ccounts" in str(mapErr.value)
     finally:
         server.shutdown()
         server.server_close()

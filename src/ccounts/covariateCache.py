@@ -212,6 +212,21 @@ def resolveAllowDownload(allowDownload=None) -> bool:
     )
 
 
+_sequenceManualSource = "UCSC Genome Browser: https://hgdownload.soe.ucsc.edu/goldenPath/"
+_mappabilityManualSource = (
+    "ccounts repository: https://github.com/nolan-h-hamilton/ccounts/tree/main/src/ccounts/mappability"
+)
+
+
+def _manualDownloadContext(
+    assembly, source, target, manualSource, localOption, localFormat
+) -> str:
+    return (
+        f"{assembly}. Download {source.url} ({manualSource}) and save to {target}, "
+        f"or pass a local {localFormat} via GenomicCovariates(..., {localOption}=...)"
+    )
+
+
 def _ensureCachedFile(
     assembly,
     sources,
@@ -219,6 +234,9 @@ def _ensureCachedFile(
     subdir,
     covariateName,
     resourceType,
+    manualSource,
+    localOption,
+    localFormat,
     cacheDir=None,
     allowDownload=None,
     timeoutSeconds=60,
@@ -234,11 +252,16 @@ def _ensureCachedFile(
     if target.is_file():
         return target
 
+    errorContext = _manualDownloadContext(
+        assembly, source, target, manualSource, localOption, localFormat
+    )
+
     # check download flag before opening network connection
     if not resolveAllowDownload(allowDownload):
-        raise SourceError(kind="offline", context=assembly)
+        raise SourceError(kind="offline", context=errorContext)
 
     tmpPath = None
+    started = False
     try:
         resolvedDir.mkdir(parents=True, exist_ok=True)
         hasher = hashlib.sha256()
@@ -254,6 +277,7 @@ def _ensureCachedFile(
                 f"and none was specified...downloading from {source.url}\n"
             )
             sys.stderr.flush()
+            started = True
             with urllib.request.urlopen(source.url, timeout=timeoutSeconds) as response:
                 totalBytes = None
                 rawLength = response.headers.get("Content-Length")
@@ -288,7 +312,9 @@ def _ensureCachedFile(
         if hasher.hexdigest() != source.sha256:
             tmpPath.unlink(missing_ok=True)
             tmpPath = None
-            raise SourceError(kind="checksum", context=assembly)
+            sys.stderr.write("FAILED.\n")
+            sys.stderr.flush()
+            raise SourceError(kind="checksum", context=errorContext)
 
         sys.stderr.write("DONE.\n")
         sys.stderr.write(f"Writing to cache: {target}\n")
@@ -299,7 +325,10 @@ def _ensureCachedFile(
     except SourceError:
         raise
     except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
-        raise SourceError(kind="io", context=assembly) from exc
+        if started:
+            sys.stderr.write("FAILED.\n")
+            sys.stderr.flush()
+        raise SourceError(kind="io", context=errorContext) from exc
     finally:
         if tmpPath is not None:
             try:
@@ -322,6 +351,9 @@ def ensureAssemblyTwoBit(
         subdir="sequences",
         covariateName="sequence",
         resourceType="sequence (.2bit) file",
+        manualSource=_sequenceManualSource,
+        localOption="sequence",
+        localFormat=".2bit or indexed FASTA file",
         cacheDir=cacheDir,
         allowDownload=allowDownload,
         timeoutSeconds=timeoutSeconds,
@@ -342,6 +374,9 @@ def ensureAssemblyMappability(
         subdir="mappability",
         covariateName="mappability",
         resourceType="mappability (.k50.npz) file",
+        manualSource=_mappabilityManualSource,
+        localOption="mappability",
+        localFormat=".k50.npz file",
         cacheDir=cacheDir,
         allowDownload=allowDownload,
         timeoutSeconds=timeoutSeconds,
