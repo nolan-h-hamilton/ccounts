@@ -3,21 +3,62 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define ccPopMask1    0x5555555555555555ULL  // alternating 1-bit mask 0101
+#define ccPopMask2    0x3333333333333333ULL  // alternating 2-bit mask 0011
+#define ccPopMask4    0x0F0F0F0F0F0F0F0FULL  // alternating 4-bit mask 00001111
+#define ccPopSumMul   0x0101010101010101ULL  // horizontal byte-sum multiplier
+#define ccBaseMaskAll 0x0FU                  // 4-bit mask for T, C, A, G
+
 static inline uint64_t ccPopcount64(uint64_t x) {
 #if defined(__GNUC__) || defined(__clang__)
     return (uint64_t)__builtin_popcountll(x);
 #else
-    x -= (x >> 1) & 0x5555555555555555ULL;
-    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
-    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-    return (x * 0x0101010101010101ULL) >> 56;
+    x -= (x >> 1) & ccPopMask1;
+    x = (x & ccPopMask2) + ((x >> 2) & ccPopMask2);
+    x = (x + (x >> 4)) & ccPopMask4;
+    return (x * ccPopSumMul) >> 56;
 #endif
 }
 
-// map 4-bit baseMask to bitwise match on (valid, high, low)
+/**
+ * @brief Compute a 64-base match bitmask from three 1-bit sequence planes.
+ *
+ * Each bit position i in [0, 63] encodes one genomic base across three
+ * parallel 64-bit planes (v, high, low), while baseMask selects any subset
+ * of {T, C, A, G} using UCSC 2-bit codes:
+ *
+ *   base | v high low | baseMask bit
+ *   -----+------------+-------------
+ *    T   | 1  0    0  | 0x01 (bit 0)
+ *    C   | 1  0    1  | 0x02 (bit 1)
+ *    A   | 1  1    0  | 0x04 (bit 2)
+ *    G   | 1  1    1  | 0x08 (bit 3)
+ *    N   | 0  0    0  | none
+ *
+ * Three 1-bit planes (v, high, low) give the minimum 3 bits/base for 5 states
+ * {A, C, G, T, N}: parallel planes test 64 bases in 1-2 bitwise operations
+ * plus one popcount without decoding 2-bit words, save 25% memory over 4
+ * indicator planes, and count valid bases via popcount(v).
+ *
+ * Example for 6 bases [T, C, A, G, N, G] with baseMask = 0x0A (C | G):
+ *
+ *   pos  :  0  1  2  3  4  5
+ *   base :  T  C  A  G  N  G
+ *   v    :  1  1  1  1  0  1
+ *   high :  0  0  1  1  0  1
+ *   low  :  0  1  0  1  0  1
+ *           ----------------
+ *   v&low:  0  1  0  1  0  1  -> popcount = 3 matching bases
+ *
+ * @param v        Validity plane (1 for A, C, G, T and 0 for N or padding).
+ * @param high     High bit plane (1 for A or G).
+ * @param low      Low bit plane (1 for C or G).
+ * @param baseMask 4-bit subset selector (bit 0=T, bit 1=C, bit 2=A, bit 3=G).
+ * @return 64-bit word with bit i set when base i is valid and in baseMask.
+ */
 static inline uint64_t ccMatchWord(uint64_t v, uint64_t high, uint64_t low,
                                    uint8_t baseMask) {
-    switch (baseMask & 0x0FU) {
+    switch (baseMask & ccBaseMaskAll) {
         case 0x01: return v & ~(high | low);
         case 0x02: return v & ~high & low;
         case 0x03: return v & ~high;
@@ -37,6 +78,17 @@ static inline uint64_t ccMatchWord(uint64_t v, uint64_t high, uint64_t low,
     }
 }
 
+/**
+ * @brief Clear all three bitplanes over the interval [start, end).
+ *
+ * Used to mark N blocks as missing after decoding 2-bit DNA. Clears masked
+ * edge bits in the first and last 64-bit words and zeros full words between
+ * them.
+ *
+ * @param index Sequence index with allocated bitplanes.
+ * @param start Inclusive 0-based start coordinate (start < end <= length).
+ * @param end   Exclusive 0-based end coordinate.
+ */
 static void ccClearBitRange(ccSequenceIndex *index, uint64_t start, uint64_t end) {
     size_t firstWord = (size_t)(start >> 6);
     size_t lastWord = (size_t)((end - 1ULL) >> 6);
@@ -236,6 +288,19 @@ void ccSequenceIndexFinalize(ccSequenceIndex *index) {
     }
 }
 
+/**
+ * @brief Count matching and valid bases in the prefix [0, position) in O(1) time.
+ *
+ * Reads cumulative 256-bp block totals before position, then adds popcounts
+ * over at most three full 64-bit words and one masked partial word. Positions
+ * outside [0, index->length] are bounded to [0, index->length].
+ *
+ * @param index    Sequence index prepared by ccSequenceIndexFinalize.
+ * @param position Exclusive 0-based end coordinate of the prefix.
+ * @param baseMask 4-bit subset mask (bit 0=T, bit 1=C, bit 2=A, bit 3=G).
+ * @param matchOut Optional output for matching base count (may be NULL).
+ * @param validOut Optional output for valid A/C/G/T base count (may be NULL).
+ */
 void ccSequencePrefix(const ccSequenceIndex *index, int64_t position,
                       uint8_t baseMask, int64_t *matchOut, int64_t *validOut) {
     size_t block, wordBase;

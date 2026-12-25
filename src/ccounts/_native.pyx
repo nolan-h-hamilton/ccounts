@@ -682,7 +682,6 @@ cdef class _FastaSource:
 
         wordCount = (expectedLength + 63) // 64
         blockCount = expectedLength // 256 + 1
-        # allocate contiguous bitplane and checkpoint arrays owned by NumPy
         validWords = np.empty(wordCount, dtype=np.uint64)
         highWords = np.empty(wordCount, dtype=np.uint64)
         lowWords = np.empty(wordCount, dtype=np.uint64)
